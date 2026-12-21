@@ -23,13 +23,13 @@
     }
     .app {
       display: grid;
-      grid-template-columns: 380px 1fr;
+      grid-template-columns: 370px 1fr 270px;
       grid-template-rows: 44px 1fr 28px;
       height: 100vh;
     }
     header {
       grid-column: 1 / -1;
-      display: flex; align-items: center; gap: 10px;
+      display: flex; align-items: center; gap: 8px;
       padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
     }
     header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
@@ -40,15 +40,19 @@
     .spacer { flex: 1; }
     button {
       background: #21262d; color: var(--fg); border: 1px solid var(--border);
-      padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+      padding: 4px 9px; border-radius: 6px; cursor: pointer; font-size: 12px;
     }
     button:hover { background: #30363d; }
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
     button.primary:hover { background: #2563eb; }
+    button.tab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
     aside {
       display: flex; flex-direction: column;
       background: var(--panel); border-right: 1px solid var(--border);
       min-height: 0;
+    }
+    aside.inspector {
+      border-right: 0; border-left: 1px solid var(--border);
     }
     .pane-head {
       display: flex; align-items: center; justify-content: space-between;
@@ -62,17 +66,45 @@
       tab-size: 2;
     }
     pre#readout {
-      margin: 0; height: 180px; overflow: auto;
+      margin: 0; height: 190px; overflow: auto;
       padding: 10px 12px; background: #0b0f14; border-top: 1px solid var(--border);
       font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       color: #a7f3d0; white-space: pre-wrap;
     }
-    main { position: relative; min-width: 0; min-height: 0; }
+    main {
+      position: relative; min-width: 0; min-height: 0;
+      display: flex; flex-direction: column;
+    }
+    .view-bar {
+      display: flex; align-items: center; gap: 6px;
+      padding: 6px 10px; background: #11161d; border-bottom: 1px solid var(--border);
+    }
+    .view-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
     canvas#viewport { display: block; width: 100%; height: 100%; cursor: grab; }
     canvas#viewport:active { cursor: grabbing; }
+    #svg-stage {
+      display: none; width: 100%; height: 100%; overflow: auto;
+      background: #1b2028; padding: 14px; align-items: center; justify-content: center;
+    }
+    #svg-stage.active { display: flex; }
+    #svg-stage svg { max-width: 100%; max-height: 100%; height: auto; box-shadow: 0 6px 24px rgba(0,0,0,0.45); }
     .hud {
       position: absolute; top: 10px; right: 12px; display: flex; gap: 6px;
     }
+    .inspector-body {
+      flex: 1; overflow: auto; padding: 12px;
+      font-size: 12px; color: var(--fg);
+    }
+    .prop-empty { color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .prop-title { font-size: 14px; font-weight: 600; margin: 0 0 4px; color: #93c5fd; }
+    .prop-cat { font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+    .prop-grid {
+      display: grid; grid-template-columns: 100px 1fr; gap: 5px 8px;
+      border-top: 1px solid var(--border); padding-top: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px;
+    }
+    .prop-k { color: var(--muted); }
+    .prop-v { color: var(--fg); word-break: break-word; }
     footer {
       grid-column: 1 / -1;
       display: flex; align-items: center; gap: 16px;
@@ -81,15 +113,17 @@
     }
     .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ok); }
     .dot.err { background: var(--err); }
+    label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
   </style>
 </head>
 <body>
   <div class="app">
     <header>
       <h1>RevCraft</h1>
-      <span class="badge">@revcraft/wasm v0.4.0</span>
+      <span class="badge">@revcraft/wasm v0.5.0</span>
       <span class="spacer"></span>
       <button id="btn-eval" class="primary">Evaluate (Ctrl+Enter)</button>
+      <button id="btn-fea">3D FEA &amp; Rebar</button>
       <button id="btn-design">EC2 / ACI 318</button>
       <button id="btn-ifc">Export .ifc</button>
       <button id="btn-xlsx">Export SAF .xlsx</button>
@@ -102,7 +136,7 @@
         <span>RevCraft-Pipe BIM Script</span>
         <span>Meters · Z-Up</span>
       </div>
-      <textarea id="script" spellcheck="false">project("RevCraft Wave 4 Atrium", number="RC-040", unit="m")
+      <textarea id="script" spellcheck="false">project("RevCraft Wave 5 Atrium", number="RC-050", unit="m")
 level("L1", 0.0)
 level("L2", 3.6)
 level("L3", 7.2)
@@ -125,20 +159,41 @@ beam("B1", (0.5,0.5,3.6), (11.5,0.5,3.6), level="L2", w=0.3, d=0.5)
     </aside>
 
     <main>
-      <canvas id="viewport"></canvas>
-      <div class="hud">
-        <button data-cam="iso">Iso</button>
-        <button data-cam="top">Top</button>
-        <button data-cam="front">Front</button>
-        <button data-cam="right">Right</button>
+      <div class="view-bar">
+        <button class="tab active" data-view="3d">3D WebGL2</button>
+        <button class="tab" data-view="plan">2D Floor Plan (SVG)</button>
+        <button class="tab" data-view="section">Section A-A (HLR SVG)</button>
+        <label class="chk"><input type="checkbox" id="chk-hidden" /> Hidden Lines</label>
+        <span class="spacer"></span>
+        <button id="btn-clear-sel">Clear Selection</button>
+      </div>
+      <div class="view-stage">
+        <canvas id="viewport"></canvas>
+        <div id="svg-stage"></div>
+        <div class="hud" id="cam-hud">
+          <button data-cam="iso">Iso</button>
+          <button data-cam="top">Top</button>
+          <button data-cam="front">Front</button>
+          <button data-cam="right">Right</button>
+        </div>
       </div>
     </main>
+
+    <aside class="inspector">
+      <div class="pane-head">
+        <span>BIM Property Inspector</span>
+        <span id="sel-badge">None</span>
+      </div>
+      <div class="inspector-body" id="inspector-body">
+        <p class="prop-empty">Click any element in the 3D WebGL2 viewport to inspect its BIM parameters, watertightness, volume, and bounding dimensions.</p>
+      </div>
+    </aside>
 
     <footer>
       <span><span id="status-dot" class="dot"></span> <span id="status-text">Initializing</span></span>
       <span id="metrics"></span>
       <span class="spacer"></span>
-      <span>Drag: Orbit · Shift+Drag: Pan · Wheel: Zoom</span>
+      <span>Click: Inspect · Drag: Orbit · Shift+Drag: Pan · Wheel: Zoom</span>
     </footer>
   </div>
   <script type="module" src="./viewer.js"></script>

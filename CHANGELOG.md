@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.0] - 2026-12-21
+### Added
+- **Direct-Stiffness 3D Matrix FEA Solver & Automated ULS Rebar Detailing (`revcraft_formats::fea`)**: Pure-Rust 12×12 Euler-Bernoulli 3D frame element stiffness matrix, 3D direction-cosine transformation, consistent gravity/UDL nodal load vectors, Dirichlet boundary-condition partitioning, partial-pivoting linear solver with singularity guard, nodal displacements, support reactions, member end/midspan envelopes (`N, Vy, Vz, T, My, Mz`), and automated Eurocode 2 (EN 1992-1-1) + ACI 318-19 discrete rebar & stirrup callouts (`revcraft fea`, MCP `inspect(fea=...)`, WASM `eval_fea_json`).
+- **Clean-Room `.rfa` Extrusion/Sweep/Revolve/Blend Geometry Decoding (`revcraft_formats::rvt_cfb`)**: Decodes `RfaSolidKind::{Extrusion, Sweep, Revolve, Blend}` primitives (with void tagging, unit conversion, and bounding-box partition fallback diagnostics) and generates watertight `PolyMesh` solids via `rfa_primitives_to_meshes`.
+- **Interactive 2D Plan/Section Viewports & Click-to-Inspect BIM Properties (`web/viewer/` + `@revcraft/wasm`)**: WebGL2 offscreen color-ID framebuffer `readPixels` object picking, selection highlight, BIM Property Inspector panel, interactive **2D Floor Plan (SVG)** (`eval_to_svg`) and **Section A-A (HLR SVG)** (`eval_to_section_svg` via `svg::draw_hlr_section_svg`) viewport tabs with hidden-line toggle, and one-click **3D FEA & Rebar** analysis in the browser.
+
 ## [0.4.0] - 2026-12-21
 ### Added
 - **Sloped Glazing & Curtain Wall Systems**: Tilted 3D plane-frame B-Rep builder (`revcraft_geom::curtain_stair`) with continuous mullions, trimmed inner-face transoms, inset IGU glazing panels, `sloped_glazing(...)` / `curtain_system(...)` DSL commands, and IFC4X3 `IFCCURTAINWALL` / `IFCROOF(..., .USERDEFINED.)` `'SLOPEDGLAZING'` + `IFCRELAGGREGATES` decomposition (`IFCMEMBER` + `IFCPLATE`).

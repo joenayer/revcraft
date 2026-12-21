@@ -11,6 +11,7 @@ use revcraft_bim::structural_code::{
 use revcraft_engine::Session;
 use revcraft_engine::crdt::{CrdtBimDoc, read_git_workset_refs, write_git_workset_ref};
 use revcraft_engine::diff::{diff_models, diff_to_markdown};
+use revcraft_formats::fea::{FeaLoadOptions, fea_report_to_markdown, solve_saf_fea};
 use revcraft_formats::pdf::ViewPreset;
 use revcraft_formats::{export_schedule_csv, glb, ifc, pdf, rvt_cfb, saf, saf_xlsx, svg};
 use revcraft_lang::{GRAMMAR_GBNF, SPEC_CORE, eval_script, topic_doc};
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         "qto" => cmd_qto(&args[1..]),
         "bbs" => cmd_bbs(&args[1..]),
         "design" => cmd_design(&args[1..]),
+        "fea" => cmd_fea(&args[1..]),
         "saf" => cmd_saf(&args[1..]),
         "workset" => cmd_workset(&args[1..]),
         "rvt-inspect" => cmd_rvt_inspect(&args[1..]),
@@ -62,6 +64,7 @@ USAGE:
   revcraft qto <SCRIPT.rcp|.ifc> [--format md|csv|json] [--cci <FLOAT>]
   revcraft bbs <SCRIPT.rcp|.ifc> [--format md|csv|json] [--rounding ceil25|nearest25] [--strict-bs8666]
   revcraft design <SCRIPT.rcp|.ifc> [--code ec2|aci318|both] [--format md|json]
+  revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]
   revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--xlsx <FILE.xlsx>] [--out <DIR>]
   revcraft workset <claim|relinquish|status|sync|compact> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
   revcraft rvt-inspect <FILE.rvt|.rfa> [--json]
@@ -850,6 +853,132 @@ fn cmd_qto(args: &[String]) -> ExitCode {
         _ => print!("{}", qto_to_markdown(&qto)),
     }
     ExitCode::SUCCESS
+}
+
+fn cmd_fea(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut udl_kn_m: f64 = 25.0;
+    let mut self_weight: f64 = 1.35;
+    let mut snap_tol_mm: f64 = 25.0;
+    let mut support = "fixed".to_string();
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    eprintln!("missing value for --format");
+                    return ExitCode::from(2);
+                };
+                let f_low = f.to_ascii_lowercase();
+                if !matches!(f_low.as_str(), "md" | "json") {
+                    eprintln!("invalid --format value '{f}': expected 'md' or 'json'");
+                    return ExitCode::from(2);
+                }
+                format = f_low;
+            }
+            "--udl-kn-m" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                else {
+                    eprintln!("invalid --udl-kn-m value");
+                    return ExitCode::from(2);
+                };
+                udl_kn_m = v;
+            }
+            "--self-weight" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                else {
+                    eprintln!("invalid --self-weight value");
+                    return ExitCode::from(2);
+                };
+                self_weight = v;
+            }
+            "--snap-tol-mm" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                else {
+                    eprintln!("invalid --snap-tol-mm value");
+                    return ExitCode::from(2);
+                };
+                snap_tol_mm = v;
+            }
+            "--support" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --support");
+                    return ExitCode::from(2);
+                };
+                let s_low = v.to_ascii_lowercase();
+                if !matches!(s_low.as_str(), "fixed" | "hinged") {
+                    eprintln!("invalid --support value '{v}': expected 'fixed' or 'hinged'");
+                    return ExitCode::from(2);
+                }
+                support = s_low;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!(
+            "usage: revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]"
+        );
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let saf_model = saf::extract_saf_model(&model, snap_tol_mm * 1e-3, &support);
+    if saf_model.point_supports.is_empty() {
+        eprintln!(
+            "warning: SAF model extracted 0 point supports (check column/foundation connectivity or --snap-tol-mm)"
+        );
+    }
+    let opts = FeaLoadOptions {
+        beam_udl_kn_m: udl_kn_m,
+        self_weight_factor: self_weight,
+        nodal_loads: Vec::new(),
+    };
+    let rep = match solve_saf_fea(&saf_model, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fea solve error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()),
+        _ => print!("{}", fea_report_to_markdown(&rep)),
+    }
+    if rep
+        .members
+        .iter()
+        .any(|m| m.ec2_rebar.status == "FAIL" || m.aci318_rebar.status == "FAIL")
+    {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn cmd_rvt_inspect(args: &[String]) -> ExitCode {

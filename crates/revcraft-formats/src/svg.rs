@@ -2,7 +2,9 @@
 //! Renders cut-plane walls with hatching, door swings, window glazing, grid
 //! bubbles, room area tags, structural columns, MEP overlays, and titleblock.
 
+use crate::pdf::ViewPreset;
 use revcraft_bim::BimModel;
+use revcraft_geom::hlr::{EdgeKind, HlrConfig, VisibilityMode, compute_hlr};
 use std::fmt::Write as _;
 
 /// Renders a crisp architectural 2D floor plan SVG with titleblock.
@@ -92,8 +94,8 @@ pub fn draw_floor_plan_svg(model: &BimModel, level_filter: Option<&str>) -> Stri
                 "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"12\" text-anchor=\"middle\" fill=\"#1E242B\" font-weight=\"bold\">{} {}</text>",
                 sx(c.x),
                 sy(c.y) - 4.0,
-                r.number,
-                r.name
+                escape_xml(&r.number),
+                escape_xml(&r.name)
             );
             let _ = writeln!(
                 out,
@@ -116,7 +118,7 @@ pub fn draw_floor_plan_svg(model: &BimModel, level_filter: Option<&str>) -> Stri
             out,
             "<circle cx=\"{x0:.1}\" cy=\"{y0:.1}\" r=\"12\" fill=\"#FAF9F6\" stroke=\"#1E242B\" stroke-width=\"1.2\"/><text x=\"{x0:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" text-anchor=\"middle\" fill=\"#1E242B\">{}</text>",
             y0 + 4.0,
-            g.name
+            escape_xml(&g.name)
         );
     }
 
@@ -275,18 +277,200 @@ pub fn draw_floor_plan_svg(model: &BimModel, level_filter: Option<&str>) -> Stri
     );
     let _ = writeln!(
         out,
-        "<text x=\"32\" y=\"{}\" font-family=\"monospace\" font-size=\"16\" font-weight=\"bold\" fill=\"#1E242B\">{} — FLOOR PLAN ({active_level})</text>",
+        "<text x=\"32\" y=\"{}\" font-family=\"monospace\" font-size=\"16\" font-weight=\"bold\" fill=\"#1E242B\">{} — FLOOR PLAN ({})</text>",
         tb_y + 26.0,
-        model.project_name
+        escape_xml(&model.project_name),
+        escape_xml(&active_level)
     );
     let _ = writeln!(
         out,
         "<text x=\"32\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"#4A5568\">PROJECT: {} | ELEMENTS: {} | ENGINE: RevCraft Pure-Rust BIM | SCALE: 1:{:.0}</text>",
         tb_y + 46.0,
-        model.project_number,
+        escape_xml(&model.project_number),
         model.total_elements(),
         (1000.0 / scale.max(1.0)).round()
     );
     let _ = writeln!(out, "</svg>");
     out
+}
+
+/// Renders an analytic Hidden-Line-Removed (HLR) orthographic section or elevation SVG.
+pub fn draw_hlr_section_svg(model: &BimModel, preset: ViewPreset, show_hidden: bool) -> String {
+    let width_px = 1200.0_f64;
+    let height_px = 820.0_f64;
+    let pad = 80.0_f64;
+    let tb_h = 60.0_f64;
+
+    let built = model.build_meshes();
+    let mesh_refs: Vec<(String, &revcraft_geom::PolyMesh)> = built
+        .iter()
+        .map(|(name, _, _, mesh)| (name.clone(), mesh))
+        .collect();
+    let bbox = model.model_bbox().unwrap_or_else(|| {
+        revcraft_geom::Aabb3::new(
+            revcraft_geom::Vec3::ZERO,
+            revcraft_geom::Vec3::new(10.0, 10.0, 3.0),
+        )
+    });
+    let plane = preset.section_plane(bbox);
+    let cfg = HlrConfig {
+        visibility: if show_hidden {
+            VisibilityMode::KeepHiddenDashed
+        } else {
+            VisibilityMode::CullHidden
+        },
+        clip_front: matches!(preset, ViewPreset::SectionAA),
+        ..HlrConfig::default()
+    };
+    let hlr = compute_hlr(&mesh_refs, &plane, &cfg);
+
+    let span_u = (hlr.max_uv.x - hlr.min_uv.x).max(1.0);
+    let span_v = (hlr.max_uv.y - hlr.min_uv.y).max(1.0);
+    let vp_w = width_px - 2.0 * pad;
+    let vp_h = height_px - 2.0 * pad - tb_h;
+    let scale = (vp_w / span_u).min(vp_h / span_v);
+    let ox = pad + (vp_w - span_u * scale) * 0.5 - hlr.min_uv.x * scale;
+    let oy = (height_px - pad - tb_h) - (vp_h - span_v * scale) * 0.5 + hlr.min_uv.y * scale;
+    let sx = |u: f64| ox + u * scale;
+    let sy = |v: f64| oy - v * scale;
+
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(
+        out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {width_px} {height_px}\" width=\"{width_px}\" height=\"{height_px}\">"
+    );
+    let _ = writeln!(
+        out,
+        "<rect width=\"100%\" height=\"100%\" fill=\"#FAF9F6\"/><rect x=\"16\" y=\"16\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#1E242B\" stroke-width=\"2\"/>",
+        width_px - 32.0,
+        height_px - 32.0
+    );
+
+    // 1. Cut-loop poché fills
+    for cl in &hlr.cut_loops {
+        if cl.points.len() >= 3 {
+            let pts: Vec<String> = cl
+                .points
+                .iter()
+                .map(|p| format!("{:.1},{:.1}", sx(p.x), sy(p.y)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "<polygon points=\"{}\" fill=\"#CBD5E1\" fill-rule=\"evenodd\" stroke=\"#0F172A\" stroke-width=\"2.2\"/>",
+                pts.join(" ")
+            );
+        }
+    }
+
+    // 2. Level datum lines
+    for lvl in model.levels.values() {
+        let (_, v_lvl, _) = plane.project(revcraft_geom::Vec3::new(
+            plane.origin.x,
+            plane.origin.y,
+            lvl.elevation_m,
+        ));
+        let y = sy(v_lvl);
+        if y >= 28.0 && y <= height_px - tb_h - 24.0 {
+            let _ = writeln!(
+                out,
+                "<line x1=\"32\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#64748B\" stroke-width=\"1\" stroke-dasharray=\"10,4,2,4\"/>",
+                width_px - 140.0
+            );
+            let _ = writeln!(
+                out,
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" fill=\"#334155\">{} {:+.2}m</text>",
+                width_px - 132.0,
+                y + 4.0,
+                escape_xml(&lvl.name),
+                lvl.elevation_m
+            );
+        }
+    }
+
+    // 3. Projected HLR segments
+    for seg in &hlr.segments {
+        let (x1, y1, x2, y2) = (sx(seg.a.x), sy(seg.a.y), sx(seg.b.x), sy(seg.b.y));
+        if !seg.visible {
+            let _ = writeln!(
+                out,
+                "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" stroke=\"#94A3B8\" stroke-width=\"0.8\" stroke-dasharray=\"4,3\"/>"
+            );
+        } else {
+            let (sw, col) = match seg.kind {
+                EdgeKind::CutContour => ("2.2", "#0F172A"),
+                EdgeKind::Boundary | EdgeKind::Silhouette => ("1.3", "#1E293B"),
+                EdgeKind::Crease => ("0.85", "#475569"),
+            };
+            let _ = writeln!(
+                out,
+                "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" stroke=\"{col}\" stroke-width=\"{sw}\"/>"
+            );
+        }
+    }
+
+    // 4. Titleblock
+    let tb_y = height_px - tb_h - 16.0;
+    let _ = writeln!(
+        out,
+        "<rect x=\"16\" y=\"{tb_y}\" width=\"{}\" height=\"{tb_h}\" fill=\"#F0EFEA\" stroke=\"#1E242B\" stroke-width=\"1.5\"/>",
+        width_px - 32.0
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"32\" y=\"{}\" font-family=\"monospace\" font-size=\"15\" font-weight=\"bold\" fill=\"#1E242B\">{} — {} (ANALYTIC HLR)</text>",
+        tb_y + 24.0,
+        escape_xml(&model.project_name),
+        escape_xml(preset.label())
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"32\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"#4A5568\">SEGMENTS: {} | CUT LOOPS: {} | HIDDEN: {} | ENGINE: RevCraft Pure-Rust HLR</text>",
+        tb_y + 44.0,
+        hlr.segments.len(),
+        hlr.cut_loops.len(),
+        if show_hidden { "DASHED" } else { "CULLED" }
+    );
+    let _ = writeln!(out, "</svg>");
+    out
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revcraft_bim::Level;
+
+    #[test]
+    fn svg_escapes_xml_special_chars_in_project_and_level_names() {
+        let mut model = BimModel::new("A & B <HQ> \"2026\"");
+        model.levels.insert(
+            "L1 & <Base>".into(),
+            Level {
+                id: 1,
+                name: "L1 & <Base>".into(),
+                elevation_m: 0.0,
+            },
+        );
+        let plan = draw_floor_plan_svg(&model, None);
+        assert!(plan.contains("A &amp; B &lt;HQ&gt; &quot;2026&quot;"));
+        assert!(!plan.contains("A & B <HQ>"));
+
+        let sec = draw_hlr_section_svg(&model, ViewPreset::SectionAA, false);
+        assert!(sec.contains("A &amp; B &lt;HQ&gt; &quot;2026&quot;"));
+        assert!(!sec.contains("L1 & <Base>"));
+    }
 }

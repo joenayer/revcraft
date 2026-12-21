@@ -30,10 +30,15 @@ RevCraft is a pure-Rust, zero-bloat, AI-agent-native BIM engine targeting **110%
   - Native pure-Rust OOXML binary `.xlsx` SAF v2.1.0 writer (8 sheets, DEFLATE + CRC-32, zero external Excel crates) and Eurocode 2 (EN 1992-1-1) + ACI 318-19 ULS/SLS structural design checks (`revcraft design`, MCP `inspect(design=...)`, WASM `eval_design_json` + `eval_to_saf_xlsx`).
   - Clean-room `.rvt`/`.rfa` `BasicFileInfoDetails` decoding (`is_saved_in_later_version`), `RevitPreview*` prefix detection, and `.rfa` `PartAtom`/`Partitions/*` `FamilyGeometrySummary`.
   - CRDT causal stability barrier tombstone GC (`compact_stable_tombstones`, `delta_since`, `revcraft workset compact`) and zero-dependency browser `@revcraft/wasm` WebGL2 viewer (`web/viewer/index.html`, `web/viewer/viewer.js`).
-  - 3 new domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (20 total repo-local skills).
+  - 3 new domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (21 total repo-local skills).
 
-## Wave 5 Targets
-- Full nonlinear P-Delta / 3D matrix stiffness FEA solver (direct stiffness method for SAF frames) and automated rebar detailing from ULS envelopes.
-- Revit `.rfa` parametric family B-Rep extrusion/revolve/sweep/blend decoding from clean-room partition streams.
+- **Wave 5 (v0.5.0)**:
+  - Direct-stiffness 3D frame matrix FEA solver on SAF models (`revcraft_formats::fea`) with 12×12 Euler-Bernoulli elements, support reactions, internal force/moment envelopes, and automated Eurocode 2 (EN 1992-1-1) + ACI 318-19 ULS rebar/stirrup detailing (`revcraft fea`, MCP `inspect(fea=...)`, WASM `eval_fea_json`).
+  - Clean-room `.rfa` extrusion/sweep/revolve/blend solid primitive decoding (`decode_rfa_primitives`, `rfa_primitives_to_meshes`) with watertight B-Rep output and explicit recovery diagnostics.
+  - Interactive 2D Floor Plan (SVG) & Analytic HLR Section A-A (SVG) viewport tabs, WebGL2 offscreen color-ID framebuffer click-to-inspect BIM property drawer, and live 3D FEA readout in `web/viewer/`.
+
+## Wave 6 Targets
+- Nonlinear P-Delta second-order geometric stiffness (`K_G`) & modal eigenvalue analysis for seismic response spectrum design.
 - Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer.
-- Interactive 2D plan/section sheet viewport and click-to-inspect BIM properties in `web/viewer/`.
+- IFC4X3 `IfcReinforcingBar` / `IfcStructuralCurveMember` full round-trip import & export from automated FEA rebar detailing.
+- 2D interactive dimension/annotation editing & sheet-layout composition directly in `web/viewer/`.

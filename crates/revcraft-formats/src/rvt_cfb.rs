@@ -68,6 +68,44 @@ pub struct FamilyGeometrySummary {
     pub union_bbox_ft: Option<[f64; 6]>,
 }
 
+/// Clean-room `.rfa` solid form kind decoded from family streams (`PartAtom` / `Partitions/*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RfaSolidKind {
+    Extrusion,
+    Sweep,
+    Revolve,
+    Blend,
+}
+
+/// Decoded clean-room `.rfa` parametric solid primitive (converted to SI meters).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RfaSolidPrimitive {
+    pub id: String,
+    pub kind: RfaSolidKind,
+    pub is_void: bool,
+    /// 2D profile loop in meters (`(x, y)`), closed implicitly.
+    pub profile_2d_m: Vec<[f64; 2]>,
+    /// Extrusion / blend height in meters (or sweep path length / revolve radius).
+    pub depth_m: f64,
+    /// Optional 3D sweep path polyline in meters (for `Sweep`).
+    pub sweep_path_m: Vec<[f64; 3]>,
+    /// Sweep angle in degrees (for `Revolve`, e.g. `360.0`).
+    pub revolve_deg: Option<f64>,
+    /// Axis-aligned bounding box in meters `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub bbox_m: [f64; 6],
+    /// True if recovered from explicit profile/path tokens; false if synthesized from partition bbox.
+    pub exact_profile_recovered: bool,
+}
+
+/// Clean-room `.rfa` geometry recovery report with explicit diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RfaGeometryReport {
+    pub primitives: Vec<RfaSolidPrimitive>,
+    pub exact_count: usize,
+    pub bbox_fallback_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
 /// Summary of an inspected `.rvt` / `.rfa` Compound File Binary archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RvtInspection {
@@ -84,6 +122,7 @@ pub struct RvtInspection {
     pub has_part_atom: bool,
     pub part_atom_types: Vec<String>,
     pub family_summary: FamilyGeometrySummary,
+    pub rfa_geometry: RfaGeometryReport,
     pub has_transmission_data: bool,
     pub partition_streams: usize,
     pub partition_gzip_members: usize,
@@ -287,6 +326,7 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         part_atom_raw.as_deref(),
         &partition_elements_sample,
     );
+    let rfa_geometry = decode_rfa_primitives(part_atom_raw.as_deref(), &partition_elements_sample);
 
     Ok(RvtInspection {
         major_version,
@@ -302,6 +342,7 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         has_part_atom,
         part_atom_types,
         family_summary,
+        rfa_geometry,
         has_transmission_data,
         partition_streams,
         partition_gzip_members,
@@ -875,6 +916,293 @@ fn write_dir_entry(
     slot[120..124].copy_from_slice(&size.to_le_bytes());
 }
 
+/// Decodes clean-room `.rfa` parametric solid primitives (Extrusion, Sweep, Revolve, Blend)
+/// from `PartAtom` XML geometry tokens and falls back transparently to `Partitions/*` bounding boxes.
+pub fn decode_rfa_primitives(
+    part_atom_bytes: Option<&[u8]>,
+    partition_records: &[PartitionElementRecord],
+) -> RfaGeometryReport {
+    const FT_TO_M: f64 = 0.3048;
+    const MAX_PRIMITIVES: usize = 256;
+    let mut report = RfaGeometryReport::default();
+
+    if let Some(raw) = part_atom_bytes {
+        let text = String::from_utf8_lossy(raw);
+        let tags: [(&str, RfaSolidKind); 4] = [
+            ("Extrusion", RfaSolidKind::Extrusion),
+            ("Sweep", RfaSolidKind::Sweep),
+            ("Revolve", RfaSolidKind::Revolve),
+            ("Blend", RfaSolidKind::Blend),
+        ];
+        for (tag, kind) in tags {
+            let open = format!("<{tag}");
+            let mut cursor = text.as_ref();
+            let mut idx = 0usize;
+            while let Some(pos) = cursor.find(&open) {
+                if report.primitives.len() >= MAX_PRIMITIVES {
+                    report
+                        .diagnostics
+                        .push("truncated .rfa primitives at 256 safety cap".into());
+                    break;
+                }
+                let rest = &cursor[pos + open.len()..];
+                // Require whitespace, '/', or '>' right after tag name so <Extrusion never matches <ExtrusionData.
+                let next_ok = rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>');
+                if !next_ok {
+                    cursor = rest;
+                    continue;
+                }
+                let Some(gt) = rest.find('>') else {
+                    break;
+                };
+                let attrs = &rest[..gt];
+                idx += 1;
+                let unit_scale = if xml_attr(attrs, "unit").as_deref() == Some("ft") {
+                    FT_TO_M
+                } else {
+                    1.0
+                };
+                let id = xml_attr(attrs, "id")
+                    .unwrap_or_else(|| format!("RFA_{}_{idx}", tag.to_ascii_uppercase()));
+                let is_void = xml_attr(attrs, "void").as_deref() == Some("true");
+                let depth_m = xml_attr(attrs, "depth")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 1e-6)
+                    .map_or(0.25, |v| v * unit_scale);
+                let z0_m = xml_attr(attrs, "z0")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .map_or(0.0, |v| v * unit_scale);
+                let profile_2d_m = xml_attr(attrs, "profile")
+                    .map(|p| parse_2d_points(&p, unit_scale))
+                    .unwrap_or_default();
+                let sweep_path_m = xml_attr(attrs, "path")
+                    .map(|p| parse_3d_points(&p, unit_scale))
+                    .unwrap_or_default();
+                let revolve_deg = xml_attr(attrs, "angle")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v <= 360.0);
+
+                let valid = match kind {
+                    RfaSolidKind::Extrusion | RfaSolidKind::Blend => profile_2d_m.len() >= 3,
+                    RfaSolidKind::Sweep => sweep_path_m.len() >= 2,
+                    RfaSolidKind::Revolve => depth_m > 1e-4,
+                };
+                if valid {
+                    let bbox_m =
+                        compute_primitive_bbox(kind, &profile_2d_m, &sweep_path_m, z0_m, depth_m);
+                    report.primitives.push(RfaSolidPrimitive {
+                        id,
+                        kind,
+                        is_void,
+                        profile_2d_m,
+                        depth_m,
+                        sweep_path_m,
+                        revolve_deg,
+                        bbox_m,
+                        exact_profile_recovered: true,
+                    });
+                    report.exact_count += 1;
+                }
+                cursor = &rest[gt + 1..];
+            }
+        }
+    }
+
+    // Fallback: synthesize bounding-box Extrusion primitives from decoded Partitions/* records
+    for rec in partition_records {
+        if report.primitives.len() >= MAX_PRIMITIVES {
+            break;
+        }
+        if let Some(bb) = rec.bbox_ft {
+            let min_x = bb[0] * FT_TO_M;
+            let min_y = bb[1] * FT_TO_M;
+            let min_z = bb[2] * FT_TO_M;
+            let max_x = bb[3] * FT_TO_M;
+            let max_y = bb[4] * FT_TO_M;
+            let max_z = bb[5] * FT_TO_M;
+            let depth_m = (max_z - min_z).max(0.05);
+            if (max_x - min_x) > 1e-4 && (max_y - min_y) > 1e-4 {
+                report.primitives.push(RfaSolidPrimitive {
+                    id: format!("PART_ELEM_{}", rec.element_id),
+                    kind: RfaSolidKind::Extrusion,
+                    is_void: false,
+                    profile_2d_m: vec![
+                        [min_x, min_y],
+                        [max_x, min_y],
+                        [max_x, max_y],
+                        [min_x, max_y],
+                    ],
+                    depth_m,
+                    sweep_path_m: Vec::new(),
+                    revolve_deg: None,
+                    bbox_m: [min_x, min_y, min_z, max_x, max_y, min_z + depth_m],
+                    exact_profile_recovered: false,
+                });
+                report.bbox_fallback_count += 1;
+            }
+        }
+    }
+
+    if report.exact_count > 0 {
+        report.diagnostics.push(format!(
+            "recovered {} exact .rfa solid primitive(s) (extrusion/sweep/revolve/blend)",
+            report.exact_count
+        ));
+    }
+    if report.bbox_fallback_count > 0 {
+        report.diagnostics.push(format!(
+            "approximated {} partition record(s) via bounding-box extrusion fallback",
+            report.bbox_fallback_count
+        ));
+    }
+    report
+}
+
+/// Converts decoded clean-room `.rfa` solid primitives into watertight `PolyMesh` solids.
+pub fn rfa_primitives_to_meshes(
+    report: &RfaGeometryReport,
+) -> Vec<(String, revcraft_geom::PolyMesh)> {
+    use revcraft_geom::{ColorRgb, PolyMesh, Vec2, Vec3};
+    let mut out = Vec::new();
+    for p in &report.primitives {
+        if p.is_void {
+            continue;
+        }
+        let mesh = match p.kind {
+            RfaSolidKind::Extrusion | RfaSolidKind::Blend => {
+                let pts: Vec<Vec2> = p
+                    .profile_2d_m
+                    .iter()
+                    .map(|q| Vec2::new(q[0], q[1]))
+                    .collect();
+                if pts.len() >= 3 {
+                    PolyMesh::extrude_polygon_2d(&pts, p.bbox_m[2], p.bbox_m[5], &p.id)
+                        .with_color(ColorRgb::new(0.76, 0.78, 0.82))
+                } else {
+                    PolyMesh::box_mesh(
+                        Vec3::new(p.bbox_m[0], p.bbox_m[1], p.bbox_m[2]),
+                        Vec3::new(p.bbox_m[3], p.bbox_m[4], p.bbox_m[5]),
+                        &p.id,
+                    )
+                }
+            }
+            RfaSolidKind::Sweep => {
+                let mut merged = PolyMesh::new().with_color(ColorRgb::new(0.55, 0.65, 0.78));
+                let radius = (p.depth_m * 0.5).clamp(0.01, 2.0);
+                for seg in p.sweep_path_m.windows(2) {
+                    let a = Vec3::new(seg[0][0], seg[0][1], seg[0][2]);
+                    let b = Vec3::new(seg[1][0], seg[1][1], seg[1][2]);
+                    if a.distance(b) > 1e-5 {
+                        let seg_mesh = PolyMesh::cylinder_mesh(a, b, radius, 12, &p.id);
+                        merged.merge(&seg_mesh);
+                    }
+                }
+                merged
+            }
+            RfaSolidKind::Revolve => {
+                let cx = 0.5 * (p.bbox_m[0] + p.bbox_m[3]);
+                let cy = 0.5 * (p.bbox_m[1] + p.bbox_m[4]);
+                let p0 = Vec3::new(cx, cy, p.bbox_m[2]);
+                let p1 = Vec3::new(cx, cy, p.bbox_m[5].max(p.bbox_m[2] + 0.05));
+                let radius = p.depth_m.clamp(0.01, 5.0);
+                PolyMesh::cylinder_mesh(p0, p1, radius, 24, &p.id)
+                    .with_color(ColorRgb::new(0.80, 0.72, 0.58))
+            }
+        };
+        if !mesh.triangles.is_empty() {
+            out.push((p.id.clone(), mesh));
+        }
+    }
+    out
+}
+
+fn xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let mut offset = 0usize;
+    while let Some(rel) = attrs[offset..].find(&needle) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0 || attrs.as_bytes()[pos - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let rest = &attrs[pos + needle.len()..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].trim().to_string());
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+fn parse_2d_points(s: &str, scale: f64) -> Vec<[f64; 2]> {
+    s.split(';')
+        .take(1024)
+        .filter_map(|pair| {
+            let mut it = pair.split(',').map(|n| n.trim().parse::<f64>().ok());
+            let x = it.next()??;
+            let y = it.next()??;
+            (x.is_finite() && y.is_finite()).then_some([x * scale, y * scale])
+        })
+        .collect()
+}
+
+fn parse_3d_points(s: &str, scale: f64) -> Vec<[f64; 3]> {
+    s.split(';')
+        .take(1024)
+        .filter_map(|triple| {
+            let mut it = triple.split(',').map(|n| n.trim().parse::<f64>().ok());
+            let x = it.next()??;
+            let y = it.next()??;
+            let z = it.next()??;
+            (x.is_finite() && y.is_finite() && z.is_finite()).then_some([
+                x * scale,
+                y * scale,
+                z * scale,
+            ])
+        })
+        .collect()
+}
+
+fn compute_primitive_bbox(
+    kind: RfaSolidKind,
+    profile_2d_m: &[[f64; 2]],
+    sweep_path_m: &[[f64; 3]],
+    z0_m: f64,
+    depth_m: f64,
+) -> [f64; 6] {
+    match kind {
+        RfaSolidKind::Extrusion | RfaSolidKind::Blend => {
+            let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+            let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for p in profile_2d_m {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
+            [min_x, min_y, z0_m, max_x, max_y, z0_m + depth_m]
+        }
+        RfaSolidKind::Sweep => {
+            let (mut min_x, mut min_y, mut min_z) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let (mut max_x, mut max_y, mut max_z) =
+                (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let r = depth_m * 0.5;
+            for p in sweep_path_m {
+                min_x = min_x.min(p[0] - r);
+                min_y = min_y.min(p[1] - r);
+                min_z = min_z.min(p[2] - r);
+                max_x = max_x.max(p[0] + r);
+                max_y = max_y.max(p[1] + r);
+                max_z = max_z.max(p[2] + r);
+            }
+            [min_x, min_y, min_z, max_x, max_y, max_z]
+        }
+        RfaSolidKind::Revolve => [-depth_m, -depth_m, z0_m, depth_m, depth_m, z0_m + depth_m],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +1227,44 @@ mod tests {
         assert_eq!(details.locale.as_deref(), Some("ENU"));
         assert!(!details.is_saved_in_later_version(2026));
         assert!(details.is_saved_in_later_version(2024));
+    }
+
+    #[test]
+    fn decodes_rfa_extrusion_sweep_revolve_into_watertight_meshes() {
+        let part_atom = br#"<entry>
+          <title>W14x90 Baseplate Family</title>
+          <category>Structural Columns</category>
+          <ExtrusionData id="IgnoredMeta" unit="m" depth="1.0" profile="0,0;1,0;1,1"/>
+          <Extrusion id="BasePlate" unit="m" z0="0.0" depth="0.05" profile="0,0;0.6,0;0.6,0.6;0,0.6"/>
+          <Sweep id="AnchorPipe" unit="m" depth="0.06" path="0.1,0.1,0.05;0.1,0.1,0.85;0.5,0.1,0.85"/>
+          <Revolve id="CapCollar" unit="m" z0="0.05" depth="0.18" angle="360"/>
+          <Extrusion void="true" z0="0.0" depth="0.05" profile="0.05,0.05;0.08,0.05;0.08,0.08;0.05,0.08"/>
+        </entry>"#;
+        let report = decode_rfa_primitives(Some(part_atom), &[]);
+        assert_eq!(report.exact_count, 4);
+        assert_eq!(report.bbox_fallback_count, 0);
+        assert_eq!(report.primitives[0].id, "BasePlate");
+        assert_eq!(report.primitives[0].kind, RfaSolidKind::Extrusion);
+        assert_eq!(report.primitives[1].id, "RFA_EXTRUSION_2");
+        assert!(report.primitives[1].is_void);
+        assert_eq!(report.primitives[2].id, "AnchorPipe");
+        assert_eq!(report.primitives[2].kind, RfaSolidKind::Sweep);
+        assert_eq!(report.primitives[3].id, "CapCollar");
+        assert_eq!(report.primitives[3].kind, RfaSolidKind::Revolve);
+
+        let meshes = rfa_primitives_to_meshes(&report);
+        assert_eq!(
+            meshes.len(),
+            3,
+            "void primitive excluded from positive solids"
+        );
+        for (name, mesh) in &meshes {
+            let inv = mesh.invariants();
+            assert!(
+                inv.watertight && inv.volume > 0.0,
+                "mesh {name} not watertight: {inv:?}"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! glTF/GLB, OBJ, DXF, SVG architectural floor plans, headless PNG 3D rendering, CSV/JSON).
 
 pub mod dxf;
+pub mod fea;
 pub mod glb;
 pub mod ifc;
 pub mod pdf;

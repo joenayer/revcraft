@@ -11,6 +11,7 @@ use revcraft_bim::structural_code::{
     DesignCode, check_model_structural_codes, structural_report_to_markdown,
 };
 use revcraft_engine::Session;
+use revcraft_formats::fea::{FeaLoadOptions, fea_report_to_markdown, solve_saf_fea};
 use revcraft_formats::pdf::ViewPreset;
 use revcraft_formats::{export_schedule_csv, saf};
 use revcraft_lang::{SPEC_CORE, eval_script, topic_doc};
@@ -163,7 +164,9 @@ pub fn tools_schema() -> Value {
                     "cci": { "type": "number" },
                     "bbs": { "type": "string", "enum": ["md", "csv", "json"] },
                     "saf": { "type": "string", "enum": ["md", "json"] },
-                    "design": { "type": "string", "enum": ["ec2", "aci318", "both", "json"] }
+                    "design": { "type": "string", "enum": ["ec2", "aci318", "both", "json"] },
+                    "fea": { "type": "string", "enum": ["md", "json"] },
+                    "udl_kn_m": { "type": "number" }
                 }
             }
         },
@@ -324,6 +327,30 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
                     structural_report_to_markdown(&rep)
                 };
                 lines.push(txt);
+            }
+            if let Some(fea_fmt) = args.get("fea").and_then(Value::as_str) {
+                let udl = args.get("udl_kn_m").and_then(Value::as_f64).unwrap_or(25.0);
+                let saf_m = saf::extract_saf_model(session.model(), 0.025, "fixed");
+                let opts = FeaLoadOptions {
+                    beam_udl_kn_m: udl,
+                    ..FeaLoadOptions::default()
+                };
+                match solve_saf_fea(&saf_m, &opts) {
+                    Ok(rep) => {
+                        let txt = if fea_fmt == "json" {
+                            serde_json::to_string_pretty(&rep).unwrap_or_default()
+                        } else {
+                            fea_report_to_markdown(&rep)
+                        };
+                        lines.push(txt);
+                    }
+                    Err(e) => {
+                        return json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("fea error: {e}") }]
+                        });
+                    }
+                }
             }
             if args.get("lint").and_then(Value::as_bool).unwrap_or(false) || lines.is_empty() {
                 let obs = session.observe(0.0, true);

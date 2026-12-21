@@ -5,6 +5,7 @@ use revcraft_bim::analysis::{check_building_code, code_report_to_sarif, compute_
 use revcraft_bim::bbs::{RoundingMode, generate_bbs_for_model};
 use revcraft_bim::structural_code::{DesignCode, check_model_structural_codes};
 use revcraft_engine::Session;
+use revcraft_formats::fea::{FeaLoadOptions, solve_saf_fea};
 use revcraft_formats::pdf::ViewPreset;
 use revcraft_formats::{glb, ifc, pdf, saf, saf_xlsx, svg};
 use revcraft_lang::eval_script;
@@ -137,7 +138,38 @@ pub fn eval_design_json(script: &str, code: Option<String>) -> Result<String, Js
     serde_json::to_string_pretty(&report).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-/// Evaluates a `RevCraft-Pipe` script and returns a compact WebGL2-ready mesh scene JSON.
+/// Renders an analytic HLR orthographic section/elevation sheet to SVG for browser 2D viewports.
+#[wasm_bindgen]
+pub fn eval_to_section_svg(
+    script: &str,
+    section_preset: &str,
+    show_hidden: bool,
+) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let preset = ViewPreset::parse(section_preset)
+        .ok_or_else(|| JsValue::from_str("invalid section_preset"))?;
+    Ok(svg::draw_hlr_section_svg(
+        session.model(),
+        preset,
+        show_hidden,
+    ))
+}
+
+/// Runs 3D direct-stiffness matrix FEA on the extracted SAF frame with EC2/ACI 318 rebar detailing.
+#[wasm_bindgen]
+pub fn eval_fea_json(script: &str, udl_kn_m: f64) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let saf_m = saf::extract_saf_model(session.model(), 0.025, "fixed");
+    let opts = FeaLoadOptions {
+        beam_udl_kn_m: if udl_kn_m.is_finite() { udl_kn_m } else { 25.0 },
+        ..FeaLoadOptions::default()
+    };
+    let rep = solve_saf_fea(&saf_m, &opts).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string_pretty(&rep).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Evaluates a `RevCraft-Pipe` script and returns a compact WebGL2-ready mesh scene JSON
+/// enriched with 1-based `pick_id` and per-element BIM properties for click-to-inspect.
 #[wasm_bindgen]
 pub fn eval_to_mesh_json(script: &str) -> Result<String, JsValue> {
     let session = eval_strict(script)?;
@@ -152,7 +184,8 @@ pub fn eval_to_mesh_json(script: &str) -> Result<String, JsValue> {
     });
     let meshes: Vec<serde_json::Value> = built
         .into_iter()
-        .map(|(name, cat, _id, mesh)| {
+        .enumerate()
+        .map(|(idx, (name, cat, id, mesh))| {
             let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
             for v in &mesh.vertices {
                 positions.push(v.x as f32);
@@ -165,10 +198,28 @@ pub fn eval_to_mesh_json(script: &str) -> Result<String, JsValue> {
                 indices.push(t[1]);
                 indices.push(t[2]);
             }
+            let inv = mesh.invariants();
+            let mb = mesh.bbox();
+            let dims = mb.map_or([0.0_f64; 3], |b| {
+                let s = b.size();
+                [
+                    (s.x * 1000.0).round() / 1000.0,
+                    (s.y * 1000.0).round() / 1000.0,
+                    (s.z * 1000.0).round() / 1000.0,
+                ]
+            });
+            let props = element_properties_json(model, &name);
             json!({
+                "pick_id": idx + 1,
+                "id": id,
                 "name": name,
                 "category": format!("{cat:?}"),
                 "color": mesh.color,
+                "triangles": mesh.triangles.len(),
+                "volume_m3": (inv.volume * 1000.0).round() / 1000.0,
+                "watertight": inv.watertight,
+                "dims_m": dims,
+                "props": props,
                 "positions": positions,
                 "indices": indices,
             })
@@ -182,6 +233,127 @@ pub fn eval_to_mesh_json(script: &str) -> Result<String, JsValue> {
         "meshes": meshes,
     });
     serde_json::to_string(&scene).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn element_properties_json(model: &revcraft_bim::BimModel, name: &str) -> serde_json::Value {
+    if let Some(w) = model.walls.get(name) {
+        return json!({
+            "type": "Wall",
+            "level": w.level,
+            "length_m": (w.length_m() * 1000.0).round() / 1000.0,
+            "height_m": w.height_m,
+            "thickness_m": w.thickness_m,
+            "curtain": w.is_curtain,
+            "assembly": w.assembly_type,
+        });
+    }
+    if let Some(fl) = model.floors.get(name) {
+        return json!({
+            "type": "Floor",
+            "level": fl.level,
+            "thickness_m": fl.thickness_m,
+            "vertices": fl.boundary.len(),
+        });
+    }
+    if let Some(c) = model.columns.get(name) {
+        return json!({
+            "type": "Column",
+            "base_level": c.base_level,
+            "top_level": c.top_level,
+            "width_m": c.width_m,
+            "depth_m": c.depth_m,
+            "material": c.material,
+        });
+    }
+    if let Some(b) = model.beams.get(name) {
+        return json!({
+            "type": "Beam",
+            "level": b.level,
+            "width_m": b.width_m,
+            "depth_m": b.depth_m,
+            "material": b.material,
+        });
+    }
+    if let Some(st) = model.stairs.get(name) {
+        return json!({
+            "type": "Stair",
+            "base_level": st.base_level,
+            "top_level": st.top_level,
+            "width_m": st.width_m,
+            "risers": st.risers,
+            "stories": st.stories,
+            "topology": format!("{:?}", st.topology),
+        });
+    }
+    if let Some(sg) = model.curtain_systems.get(name).or_else(|| {
+        model
+            .curtain_systems
+            .iter()
+            .find(|(k, _)| name.starts_with(&format!("{k}_")))
+            .map(|(_, v)| v)
+    }) {
+        return json!({
+            "type": "SlopedGlazing",
+            "parent": sg.name,
+            "level": sg.level,
+            "height_m": sg.height_m,
+            "slope_deg": sg.slope_deg,
+            "u_spacing_m": sg.u_spacing_m,
+            "v_spacing_m": sg.v_spacing_m,
+        });
+    }
+    if let Some(d) = model.doors.get(name) {
+        return json!({
+            "type": "Door",
+            "host_wall": d.host_wall,
+            "width_m": d.width_m,
+            "height_m": d.height_m,
+            "offset_m": d.offset_along_wall_m,
+        });
+    }
+    if let Some(win) = model.windows.get(name) {
+        return json!({
+            "type": "Window",
+            "host_wall": win.host_wall,
+            "width_m": win.width_m,
+            "height_m": win.height_m,
+            "sill_m": win.sill_m,
+        });
+    }
+    if let Some(f) = model.foundations.get(name) {
+        return json!({
+            "type": "Foundation",
+            "level": f.level,
+            "width_m": f.width_m,
+            "length_m": f.length_m,
+            "depth_m": f.depth_m,
+            "material": f.material,
+        });
+    }
+    if let Some(rf) = model.roofs.get(name) {
+        return json!({
+            "type": "Roof",
+            "level": rf.level,
+            "thickness_m": rf.thickness_m,
+            "slope_deg": rf.slope_deg,
+        });
+    }
+    if let Some(du) = model.ducts.get(name) {
+        return json!({
+            "type": "Duct",
+            "width_m": du.width_m,
+            "height_m": du.height_m,
+            "system": du.system,
+        });
+    }
+    if let Some(pi) = model.pipes.get(name) {
+        return json!({
+            "type": "Pipe",
+            "diameter_m": pi.diameter_m,
+            "system": pi.system,
+        });
+    }
+    json!({ "type": "Element" })
 }
 
 fn eval_strict(script: &str) -> Result<Session, JsValue> {

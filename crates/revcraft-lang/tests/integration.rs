@@ -40,10 +40,11 @@ fn full_multidiscipline_bim_pipeline() {
     assert!(dxf_str.contains("S-GRID"));
     assert!(dxf_str.contains("M-DUCT"));
 
-    // Verify SVG architectural floor plan
+    // Verify SVG architectural floor plan (XML-escaped room name)
     let svg_str = svg::draw_floor_plan_svg(session.model(), Some("L1"));
     assert!(svg_str.contains("<svg"));
-    assert!(svg_str.contains("Lobby & Gallery"));
+    assert!(svg_str.contains("Lobby &amp; Gallery"));
+    assert!(!svg_str.contains("Lobby & Gallery"));
     assert!(svg_str.contains("wallHatch"));
 
     // Verify headless PNG 3D software render magic

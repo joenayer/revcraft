@@ -333,3 +333,30 @@ tier = "P1"
 status = "shipped"
 command = "web/viewer/index.html"
 test = "xtask::check_wasm_non_stub"
+
+[[feature]]
+id = "STRUCT-005"
+area = "Structure"
+name = "Direct-Stiffness 3D Frame Matrix FEA Solver on SAF Models with Automated EC2 & ACI 318-19 ULS Rebar Detailing"
+tier = "P1"
+status = "shipped"
+command = "fea --udl-kn-m 25 --format md|json"
+test = "revcraft_formats::fea::tests::cantilever_tip_deflection_matches_euler_bernoulli_theory"
+
+[[feature]]
+id = "FMT-006"
+area = "Formats"
+name = "Clean-Room .rfa Extrusion, Sweep, Revolve & Blend Solid Geometry Decoding into Watertight B-Rep Meshes"
+tier = "P1"
+status = "shipped"
+command = "rvt-inspect <file.rfa>"
+test = "revcraft_formats::rvt_cfb::tests::decodes_rfa_extrusion_sweep_revolve_into_watertight_meshes"
+
+[[feature]]
+id = "BEYOND-007"
+area = "110% Beyond Revit"
+name = "Interactive Browser 2D Floor Plan & Analytic HLR Section Viewports + WebGL2 Color-ID Click-to-Inspect BIM Properties"
+tier = "P1"
+status = "shipped"
+command = "web/viewer/index.html (3D Pick + 2D Plan/Section SVG + Live FEA)"
+test = "xtask::check_wasm_non_stub"
