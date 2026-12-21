@@ -1,0 +1,11 @@
+/target
+/out
+/fuzz-out
+*.glb
+*.ifc
+*.dxf
+*.png
+*.svg
+*.rvt
+*.rfa
+.DS_Store

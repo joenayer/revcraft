@@ -1,0 +1,17 @@
+[package]
+name = "revcraft-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+revcraft-engine.workspace = true
+revcraft-formats.workspace = true
+revcraft-lang.workspace = true
+
+[lints]
+workspace = true

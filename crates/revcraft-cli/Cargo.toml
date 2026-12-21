@@ -1,0 +1,20 @@
+[package]
+name = "revcraft-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "revcraft"
+path = "src/main.rs"
+
+[dependencies]
+revcraft-bim.workspace = true
+revcraft-engine.workspace = true
+revcraft-formats.workspace = true
+revcraft-lang.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

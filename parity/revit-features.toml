@@ -1,0 +1,218 @@
+# Machine-Checked Autodesk Revit Parity Ledger (Storytold parity.rs pattern)
+# Checked by `cargo xtask parity` in CI.
+
+[[feature]]
+id = "DATUM-001"
+area = "Datum"
+name = "Levels & Elevations"
+tier = "P0"
+status = "shipped"
+command = "level"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "DATUM-002"
+area = "Datum"
+name = "Structural Grids & Bubbles"
+tier = "P0"
+status = "shipped"
+command = "grid"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "ARCH-001"
+area = "Architecture"
+name = "Compound Multi-Layer Walls (R-Value, Fire Rating, Cost)"
+tier = "P0"
+status = "shipped"
+command = "wall"
+test = "revcraft_geom::tests::wall_with_door_and_window_subtracts_exact_opening_volume"
+
+[[feature]]
+id = "ARCH-002"
+area = "Architecture"
+name = "Hosted Doors & Windows with True Boolean Wall Cutouts"
+tier = "P0"
+status = "shipped"
+command = "door|window"
+test = "revcraft_geom::tests::wall_with_door_and_window_subtracts_exact_opening_volume"
+
+[[feature]]
+id = "ARCH-003"
+area = "Architecture"
+name = "Curtain Walls"
+tier = "P0"
+status = "shipped"
+command = "curtain_wall"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "ARCH-004"
+area = "Architecture"
+name = "Arbitrary Polygon Floors, Roofs & Ceilings (Ear-Clipped Watertight)"
+tier = "P0"
+status = "shipped"
+command = "floor|roof|ceiling"
+test = "revcraft_geom::tests::l_shaped_polygon_extrusion_is_watertight"
+
+[[feature]]
+id = "ARCH-005"
+area = "Architecture"
+name = "Stairs with IBC/Blondel Ergonomic Code Checking"
+tier = "P0"
+status = "shipped"
+command = "stair"
+test = "revcraft_geom::tests::cylinder_and_stair_are_watertight"
+
+[[feature]]
+id = "ARCH-006"
+area = "Architecture"
+name = "Rooms with Automatic Area, Perimeter & Volume"
+tier = "P0"
+status = "shipped"
+command = "room"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "STRUCT-001"
+area = "Structure"
+name = "Structural Columns (Rectangular & Circular), Beams & Foundations"
+tier = "P0"
+status = "shipped"
+command = "column|beam|foundation"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "MEP-001"
+area = "MEP"
+name = "HVAC Ducts & Plumbing Pipes with System Classification"
+tier = "P0"
+status = "shipped"
+command = "duct|pipe"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "FAM-001"
+area = "Families"
+name = "Parametric Families with Formula Engine & Cycle Detection"
+tier = "P0"
+status = "shipped"
+command = "family|place"
+test = "revcraft_bim::formula::tests::resolves_dependent_revit_family_formulas"
+
+[[feature]]
+id = "COORD-001"
+area = "Coordination"
+name = "3D Cross-Discipline Clash Detection & Strict BIM Invariants"
+tier = "P0"
+status = "shipped"
+command = "eval --strict"
+test = "revcraft_engine::tests::detects_mep_structural_clash"
+
+[[feature]]
+id = "COORD-002"
+area = "Coordination"
+name = "O(1) Copy-on-Write Transactions (Checkpoint, Rollback, Undo)"
+tier = "P0"
+status = "shipped"
+command = "tx"
+test = "revcraft_engine::tests::cow_checkpoint_and_rollback"
+
+[[feature]]
+id = "DOC-001"
+area = "Documentation"
+name = "Parametric Schedules & BOQ Takeoffs (Walls, Doors, Windows, Rooms, MEP)"
+tier = "P0"
+status = "shipped"
+command = "schedule"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "DOC-002"
+area = "Documentation"
+name = "2D Architectural Floor Plan SVG with Hatching, Door Swings, Grids & Titleblock"
+tier = "P0"
+status = "shipped"
+command = "draw"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "DOC-003"
+area = "Documentation"
+name = "Headless Zero-GPU 3D Software PNG Renderer"
+tier = "P0"
+status = "shipped"
+command = "render"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "FMT-001"
+area = "Formats"
+name = "Clean-Room .rvt/.rfa OLE2/CFB Binary Inspector (BasicFileInfo, Preview, ElemTable)"
+tier = "P0"
+status = "shipped"
+command = "rvt-inspect"
+test = "revcraft_formats::rvt_cfb::tests::parses_synthetic_revit_cfb_container"
+
+[[feature]]
+id = "FMT-002"
+area = "Formats"
+name = "ISO 10303-21 IFC4X3_ADD2 STEP Export & Round-Trip Import"
+tier = "P0"
+status = "shipped"
+command = "export .ifc"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "FMT-003"
+area = "Formats"
+name = "glTF 2.0 / GLB PBR + BIM Extras & Layered ASCII DXF Export"
+tier = "P0"
+status = "shipped"
+command = "export .glb|.dxf"
+test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+
+[[feature]]
+id = "AGENT-001"
+area = "AI Agent Native"
+name = "Sub-800-Token 4-Tool Stdio MCP Server + GBNF Constrained Decoding Grammar"
+tier = "P0"
+status = "shipped"
+command = "revcraft-mcp"
+test = "revcraft_lang::tests::gbnf_grammar_is_present"
+
+[[feature]]
+id = "ARCH-007"
+area = "Architecture"
+name = "Curved Arc Walls & Automatic Mitered L/T/X Wall Corner Joins"
+tier = "P1"
+status = "planned"
+command = "wall"
+test = ""
+
+[[feature]]
+id = "STRUCT-002"
+area = "Structure"
+name = "3D Rebar Cages, BS 8666 Bar Bending Schedules & Analytical SAF Export"
+tier = "P1"
+status = "planned"
+command = "rebar"
+test = ""
+
+[[feature]]
+id = "FMT-004"
+area = "Formats"
+name = "Full Revit 2024-2027 Partitions/* Element Geometry Decoding"
+tier = "P1"
+status = "partial"
+command = "rvt-inspect"
+test = "revcraft_formats::rvt_cfb::tests::parses_synthetic_revit_cfb_container"
+
+[[feature]]
+id = "DOC-004"
+area = "Documentation"
+name = "ISO 19005-2 PDF/A-2b Multi-Sheet Vector Plotter & Analytic HLR Sections"
+tier = "P1"
+status = "planned"
+command = "sheet"
+test = ""

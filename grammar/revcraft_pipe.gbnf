@@ -1,0 +1,26 @@
+# RevCraft-Pipe GBNF Constrained-Decoding Grammar (v0.1.0)
+root       ::= (ws stmt nl)* ws
+stmt       ::= comment | assign | pipeline | call
+comment    ::= "#" [^\n]*
+assign     ::= ident ws "=" ws expr
+pipeline   ::= call (ws "|" ws pipe-op)*
+pipe-op    ::= ("door" | "window") "(" args? ")"
+call       ::= fn-name "(" args? ")"
+fn-name    ::= "project" | "level" | "grid" | "wall" | "curtain_wall" | "door" | "window"
+             | "floor" | "roof" | "ceiling" | "stair" | "room" | "column" | "beam"
+             | "foundation" | "duct" | "pipe" | "family" | "place" | "view" | "sheet"
+             | "checkpoint" | "rollback" | "undo"
+args       ::= arg (ws "," ws arg)*
+arg        ::= (ident ws "=" ws)? val
+val        ::= string | point3 | point2 | list | expr
+point2     ::= "(" ws expr ws "," ws expr ws ")"
+point3     ::= "(" ws expr ws "," ws expr ws "," ws expr ws ")"
+list       ::= "[" ws (val (ws "," ws val)*)? ws "]"
+expr       ::= term (ws ("+" | "-") ws term)*
+term       ::= factor (ws ("*" | "/") ws factor)*
+factor     ::= number | ident | "(" ws expr ws ")" | "-" factor
+string     ::= "\"" [^"\n]* "\""
+ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*
+number     ::= "-"? [0-9]+ ("." [0-9]+)?
+ws         ::= [ \t]*
+nl         ::= ("\r"? "\n" | ";")+

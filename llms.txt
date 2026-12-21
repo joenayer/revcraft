@@ -1,0 +1,11 @@
+# RevCraft (llms.txt)
+> Pure-Rust, zero-bloat, AI-agent-native BIM engine targeting 100% Autodesk Revit parity.
+
+- Capability Map: spec/capability-map.md
+- Revit Parity Ledger: parity/revit-features.toml
+- GBNF Grammar: grammar/revcraft_pipe.gbnf
+- Agent Skill: SKILL.md
+- Agent Rules: AGENTS.md
+- Example Model: examples/two_story_office.rcp
+- CLI: `revcraft eval --strict --out model.ifc,model.glb,plan.dxf --draw plan.svg --render iso.png examples/two_story_office.rcp`
+- MCP: `revcraft-mcp --root /workspace` (4 tools: eval, inspect, tx, export; < 800 tokens)
