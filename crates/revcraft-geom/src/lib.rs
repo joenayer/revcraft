@@ -1,6 +1,14 @@
 //! Layer 0: Pure-Rust f64 geometry kernel, watertight mesh primitives,
 //! wall-opening boolean subdivision, 2D polygon ops, and topological invariants.
 
+pub mod wave2;
+
+pub use wave2::{
+    JoinConfig, JoinKind, Obb3, RebarCageResult, RebarCageSpec, SectionProperties,
+    TrimmedWallPolygon, WShapeSpec, WallJoinInput, extrude_w_shape, generate_rebar_cage,
+    intersect_lines_2d, obb_sat_distance, solve_wall_joins,
+};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -342,10 +350,7 @@ impl PolyMesh {
         self.vertices.extend_from_slice(&other.vertices);
         for (idx, &[a, b, c]) in other.triangles.iter().enumerate() {
             self.triangles.push([a + base, b + base, c + base]);
-            let tag = other
-                .face_tags
-                .get(idx)
-                .map_or("solid", String::as_str);
+            let tag = other.face_tags.get(idx).map_or("solid", String::as_str);
             self.face_tags.push(tag.to_string());
         }
         if self.color.is_none() {
@@ -570,12 +575,16 @@ impl PolyMesh {
 
         for i in 0..segs {
             let theta = std::f64::consts::TAU * (i as f64) / (segs as f64);
-            let offset = u.scale(theta.cos() * radius).plus(v.scale(theta.sin() * radius));
+            let offset = u
+                .scale(theta.cos() * radius)
+                .plus(v.scale(theta.sin() * radius));
             m.vertices.push(p0.plus(offset));
         }
         for i in 0..segs {
             let theta = std::f64::consts::TAU * (i as f64) / (segs as f64);
-            let offset = u.scale(theta.cos() * radius).plus(v.scale(theta.sin() * radius));
+            let offset = u
+                .scale(theta.cos() * radius)
+                .plus(v.scale(theta.sin() * radius));
             m.vertices.push(p1.plus(offset));
         }
         for i in 0..segs {
@@ -762,9 +771,9 @@ fn ear_clip_2d(pts: &[Vec2]) -> Vec<[usize; 3]> {
             if b.minus(a).cross(c.minus(a)) <= 1e-12 {
                 continue;
             }
-            let any_inside = indices.iter().any(|&k| {
-                k != prev && k != curr && k != next && point_in_tri_2d(pts[k], a, b, c)
-            });
+            let any_inside = indices
+                .iter()
+                .any(|&k| k != prev && k != curr && k != next && point_in_tri_2d(pts[k], a, b, c));
             if !any_inside {
                 tris.push([prev, curr, next]);
                 indices.remove(i);

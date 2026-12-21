@@ -1,0 +1,14 @@
+name: Feature Request
+description: Propose a Revit-parity or 110%-beyond-Revit capability
+labels: ["enhancement"]
+body:
+  - type: input
+    id: parity_id
+    attributes:
+      label: Parity Ledger Area (Datum / Arch / Struct / MEP / Formats / Beyond)
+  - type: textarea
+    id: description
+    attributes:
+      label: Specification & Acceptance Criteria
+    validations:
+      required: true

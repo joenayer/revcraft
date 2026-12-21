@@ -12,6 +12,9 @@ use thiserror::Error;
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 const NOSTREAM: u32 = 0xFFFF_FFFF;
+/// Revit checksum-paged stream geometry (64,896-byte payload + 353-byte ECC trailer).
+pub const REVIT_PAGE_TOTAL: usize = 65_249;
+pub const REVIT_PAGE_PAYLOAD: usize = 64_896;
 
 #[derive(Debug, Error)]
 pub enum RvtCfbError {
@@ -23,6 +26,15 @@ pub enum RvtCfbError {
     CorruptedStream,
     #[error("deflate decompression failed: {0}")]
     Decompress(String),
+}
+
+/// Decoded Revit 2024+ `Partitions/*` element record header + bounding box (feet).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionElementRecord {
+    pub element_id: u64,
+    pub built_in_category: i64,
+    pub placement_kind: u32,
+    pub bbox_ft: Option<[f64; 6]>,
 }
 
 /// Summary of an inspected `.rvt` / `.rfa` Compound File Binary archive.
@@ -38,7 +50,11 @@ pub struct RvtInspection {
     pub elem_table_count: Option<usize>,
     pub elem_table_sample_ids: Vec<i64>,
     pub has_part_atom: bool,
+    pub part_atom_types: Vec<String>,
     pub has_transmission_data: bool,
+    pub partition_streams: usize,
+    pub partition_gzip_members: usize,
+    pub partition_elements_sample: Vec<PartitionElementRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,19 +160,18 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         Vec::new()
     };
 
-    let mini_fat: Vec<u32> = if first_mini_fat_sector != ENDOFCHAIN
-        && first_mini_fat_sector != NOSTREAM
-    {
-        let raw = read_fat_chain(data, &fat, first_mini_fat_sector, sector_size, None)
-            .unwrap_or_default();
-        raw.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mini_fat: Vec<u32> =
+        if first_mini_fat_sector != ENDOFCHAIN && first_mini_fat_sector != NOSTREAM {
+            let raw = read_fat_chain(data, &fat, first_mini_fat_sector, sector_size, None)
+                .unwrap_or_default();
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     // Walk full directory tree preserving full paths (e.g. Global/Latest vs Formats/Latest)
     let mut path_map: BTreeMap<String, usize> = BTreeMap::new();
@@ -171,7 +186,11 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
     let mut elem_table_count = None;
     let mut elem_table_sample_ids = Vec::new();
     let mut has_part_atom = false;
+    let mut part_atom_types = Vec::new();
     let mut has_transmission_data = false;
+    let mut partition_streams = 0usize;
+    let mut partition_gzip_members = 0usize;
+    let mut partition_elements_sample = Vec::new();
 
     for (path, &idx) in &path_map {
         let entry = &entries[idx];
@@ -203,13 +222,23 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
                 }
             } else if path.eq_ignore_ascii_case("PartAtom") {
                 has_part_atom = true;
+                part_atom_types = parse_part_atom_types(&bytes);
             } else if path.eq_ignore_ascii_case("TransmissionData") {
                 has_transmission_data = true;
             } else if path.eq_ignore_ascii_case("Global/ElemTable") {
-                let raw = maybe_inflate_revit_stream(&bytes).unwrap_or(bytes);
+                let depaged = strip_revit_pages(&bytes);
+                let raw = maybe_inflate_revit_stream(&depaged).unwrap_or(depaged);
                 if let Some((cnt, ids)) = parse_elem_table(&raw) {
                     elem_table_count = Some(cnt);
                     elem_table_sample_ids = ids;
+                }
+            } else if path.starts_with("Partitions/") || path.starts_with("partitions/") {
+                partition_streams += 1;
+                let (members, recs) = decode_partition_stream(&bytes, 16);
+                partition_gzip_members += members;
+                if partition_elements_sample.len() < 16 {
+                    let take = 16 - partition_elements_sample.len();
+                    partition_elements_sample.extend(recs.into_iter().take(take));
                 }
             }
         }
@@ -226,14 +255,165 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         elem_table_count,
         elem_table_sample_ids,
         has_part_atom,
+        part_atom_types,
         has_transmission_data,
+        partition_streams,
+        partition_gzip_members,
+        partition_elements_sample,
     })
 }
 
-/// Decompresses a Revit truncated-gzip stream (10-byte gzip header + raw DEFLATE) if present.
+/// Strips Revit's 353-byte ECC trailer at the end of every 65,249-byte page.
+pub fn strip_revit_pages(raw: &[u8]) -> Vec<u8> {
+    if raw.len() <= REVIT_PAGE_PAYLOAD {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for page in raw.chunks(REVIT_PAGE_TOTAL) {
+        let keep = page.len().min(REVIT_PAGE_PAYLOAD);
+        out.extend_from_slice(&page[..keep]);
+    }
+    out
+}
+
+/// Scans a `Partitions/*` stream (after stripping 353-byte page trailers) for gzip members,
+/// inflates each member with a bounded output cap, and decodes Revit 2024+ `u64` element records
+/// carrying `BuiltInCategory` and 6x`f64` bounding boxes (feet).
+pub fn decode_partition_stream(
+    raw: &[u8],
+    max_records: usize,
+) -> (usize, Vec<PartitionElementRecord>) {
+    let depaged = strip_revit_pages(raw);
+    let mut members = 0usize;
+    let mut records = Vec::new();
+    let mut i = 0usize;
+
+    while i + 10 < depaged.len() {
+        if depaged[i] == 0x1F && depaged[i + 1] == 0x8B && depaged[i + 2] == 0x08 {
+            if let Some(inflated) = inflate_gzip_member_bounded(&depaged[i..], 2 * 1024 * 1024) {
+                members += 1;
+                if records.len() < max_records {
+                    extract_2024_records(&inflated, max_records - records.len(), &mut records);
+                }
+            }
+            i += 10;
+        } else {
+            i += 1;
+        }
+    }
+    (members, records)
+}
+
+fn inflate_gzip_member_bounded(slice: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if slice.len() <= 10 {
+        return None;
+    }
+    let flg = slice[3];
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 {
+        // FEXTRA
+        if pos + 2 > slice.len() {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([slice[pos], slice[pos + 1]]) as usize;
+        pos = pos.saturating_add(2 + xlen);
+    }
+    if (flg & 0x08) != 0 {
+        // FNAME
+        while pos < slice.len() && slice[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        // FCOMMENT
+        while pos < slice.len() && slice[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        pos += 2; // FHCRC
+    }
+    if pos >= slice.len() {
+        return None;
+    }
+    let mut dec = DeflateDecoder::new(&slice[pos..]).take(max_bytes as u64);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).ok()?;
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn extract_2024_records(buf: &[u8], limit: usize, out: &mut Vec<PartitionElementRecord>) {
+    // Scan for Revit 2024+ Outline/ElementParents marker `[..][FF FF FF FF]` at +0x50 from record start
+    let mut i = 0x52usize;
+    while i + 0x38 <= buf.len() && out.len() < limit {
+        if buf[i..i + 4] == [0xFF, 0xFF, 0xFF, 0xFF] {
+            let rec_start = i - 0x52;
+            if let (Ok(eid), Ok(cat_u64), Ok(kind)) = (
+                read_u64(buf, rec_start),
+                read_u64(buf, rec_start + 0x12),
+                read_u32(buf, rec_start + 0x42),
+            ) {
+                let cat = cat_u64 as i64;
+                // Revit BuiltInCategory IDs are negative (~ -2_000_000..-2_999_999)
+                if (-3_000_000..=-1_999_000).contains(&cat) {
+                    let bbox_ft = read_bbox_6f64(buf, rec_start + 0x58);
+                    out.push(PartitionElementRecord {
+                        element_id: eid,
+                        built_in_category: cat,
+                        placement_kind: kind,
+                        bbox_ft,
+                    });
+                    i += 0x58;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn read_bbox_6f64(buf: &[u8], off: usize) -> Option<[f64; 6]> {
+    let slice = buf.get(off..off + 48)?;
+    let mut vals = [0.0_f64; 6];
+    for (idx, chunk) in slice.as_chunks::<8>().0.iter().enumerate() {
+        let v = f64::from_le_bytes(*chunk);
+        if !v.is_finite() || v.abs() > 1e6 {
+            return None;
+        }
+        vals[idx] = v;
+    }
+    Some(vals)
+}
+
+/// Extracts family type `<title>` entries inside `<A:part>` blocks from a `.rfa` `PartAtom` XML stream.
+pub fn parse_part_atom_types(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut types = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(part_pos) = rest.find("<A:part") {
+        rest = &rest[part_pos + 7..];
+        if let Some(t_start) = rest.find("<title>") {
+            let after = &rest[t_start + 7..];
+            if let Some(t_end) = after.find("</title>") {
+                let name = after[..t_end].trim();
+                if !name.is_empty() {
+                    types.push(name.to_string());
+                }
+                rest = &after[t_end + 8..];
+            }
+        }
+    }
+    types
+}
+
+/// Decompresses a Revit truncated-gzip stream (10-byte gzip header + raw DEFLATE) if present,
+/// strictly bounded to 32 MiB to prevent decompression bombs.
 pub fn maybe_inflate_revit_stream(bytes: &[u8]) -> Result<Vec<u8>, RvtCfbError> {
+    const MAX_INFLATE_BYTES: u64 = 32 * 1024 * 1024;
     if bytes.len() > 10 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
-        let mut decoder = DeflateDecoder::new(&bytes[10..]);
+        let mut decoder = DeflateDecoder::new(&bytes[10..]).take(MAX_INFLATE_BYTES);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
@@ -345,9 +525,12 @@ fn read_stream(
     {
         return Ok(Vec::new());
     }
-    let want = entry.stream_size as usize;
+    const MAX_STREAM_ALLOC: usize = 64 * 1024 * 1024;
+    let want = (entry.stream_size as usize)
+        .min(data.len())
+        .min(MAX_STREAM_ALLOC);
     if entry.stream_size < mini_cutoff && !mini_stream.is_empty() && !mini_fat.is_empty() {
-        let mut out = Vec::with_capacity(want);
+        let mut out = Vec::with_capacity(want.min(mini_stream.len()));
         let mut sec = entry.start_sector;
         let mut steps = 0usize;
         while sec != ENDOFCHAIN && sec != NOSTREAM && out.len() < want && steps < 65_536 {
@@ -379,11 +562,13 @@ fn read_fat_chain(
     let mut steps = 0usize;
     while sec != ENDOFCHAIN && sec != NOSTREAM && steps < 131_072 {
         steps += 1;
-        let off = sector_offset(sec, sector_size);
+        let Some(off) = checked_sector_offset(sec, sector_size) else {
+            return Err(RvtCfbError::CorruptedStream);
+        };
         if off >= data.len() {
             return Err(RvtCfbError::CorruptedStream);
         }
-        let end = (off + sector_size).min(data.len());
+        let end = off.saturating_add(sector_size).min(data.len());
         out.extend_from_slice(&data[off..end]);
         if let Some(max_len) = limit
             && out.len() >= max_len
@@ -394,6 +579,13 @@ fn read_fat_chain(
         sec = fat.get(sec as usize).copied().unwrap_or(ENDOFCHAIN);
     }
     Ok(out)
+}
+
+const fn checked_sector_offset(sector: u32, sector_size: usize) -> Option<usize> {
+    match (sector as usize).checked_mul(sector_size) {
+        Some(v) => 512usize.checked_add(v),
+        None => None,
+    }
 }
 
 const fn sector_offset(sector: u32, sector_size: usize) -> usize {
@@ -476,7 +668,16 @@ pub fn build_synthetic_rvt_cfb(basic_info_text: &str) -> Vec<u8> {
 
     // Sector 1: Directory (entry 0 = Root Entry, entry 1 = BasicFileInfo)
     let dir_off = sector_offset(1, 512);
-    write_dir_entry(&mut img[dir_off..dir_off + 128], "Root Entry", 5, NOSTREAM, NOSTREAM, 1, ENDOFCHAIN, 0);
+    write_dir_entry(
+        &mut img[dir_off..dir_off + 128],
+        "Root Entry",
+        5,
+        NOSTREAM,
+        NOSTREAM,
+        1,
+        ENDOFCHAIN,
+        0,
+    );
     write_dir_entry(
         &mut img[dir_off + 128..dir_off + 256],
         "BasicFileInfo",
@@ -532,7 +733,10 @@ mod tests {
         let res = inspect_rvt_bytes(&bytes).unwrap();
         assert_eq!(res.major_version, 3);
         assert_eq!(res.stream_count, 1);
-        assert_eq!(res.basic_file_info.get("Format").map(String::as_str), Some("2026"));
+        assert_eq!(
+            res.basic_file_info.get("Format").map(String::as_str),
+            Some("2026")
+        );
         assert_eq!(
             res.basic_file_info.get("Worksharing").map(String::as_str),
             Some("Not enabled")

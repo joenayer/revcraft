@@ -10,6 +10,7 @@ name = "revcraft-mcp"
 path = "src/main.rs"
 
 [dependencies]
+revcraft-bim.workspace = true
 revcraft-engine.workspace = true
 revcraft-formats.workspace = true
 revcraft-lang.workspace = true

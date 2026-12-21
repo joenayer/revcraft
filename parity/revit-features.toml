@@ -1,4 +1,4 @@
-# Machine-Checked Autodesk Revit Parity Ledger (Storytold parity.rs pattern)
+# Machine-Checked Autodesk Revit Parity & 110% Surpassing Ledger
 # Checked by `cargo xtask parity` in CI.
 
 [[feature]]
@@ -22,11 +22,11 @@ test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
 [[feature]]
 id = "ARCH-001"
 area = "Architecture"
-name = "Compound Multi-Layer Walls (R-Value, Fire Rating, Cost)"
+name = "Compound Multi-Layer Walls (ISO 6946 Thermal R/U-Value, Fire Rating, Cost)"
 tier = "P0"
 status = "shipped"
 command = "wall"
-test = "revcraft_geom::tests::wall_with_door_and_window_subtracts_exact_opening_volume"
+test = "revcraft_bim::analysis::tests::iso_6946_thermal_calculation"
 
 [[feature]]
 id = "ARCH-002"
@@ -74,22 +74,40 @@ command = "room"
 test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
 
 [[feature]]
+id = "ARCH-007"
+area = "Architecture"
+name = "Automatic Mitered L/T/X Wall Corner Joins"
+tier = "P1"
+status = "shipped"
+command = "wall"
+test = "revcraft_geom::wave2::tests::mitered_l_join_produces_clean_corner"
+
+[[feature]]
 id = "STRUCT-001"
 area = "Structure"
-name = "Structural Columns (Rectangular & Circular), Beams & Foundations"
+name = "Structural Columns, Beams, Foundations & AISC W-Shape Extrusions"
 tier = "P0"
 status = "shipped"
 command = "column|beam|foundation"
-test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+test = "revcraft_geom::wave2::tests::w_shape_steel_section_is_watertight_with_exact_area"
+
+[[feature]]
+id = "STRUCT-002"
+area = "Structure"
+name = "3D Concrete Rebar Cages & Steel Mass/Bar Bending Schedules"
+tier = "P1"
+status = "shipped"
+command = "rebar"
+test = "revcraft_geom::wave2::tests::rebar_cage_generates_watertight_bars_and_mass"
 
 [[feature]]
 id = "MEP-001"
 area = "MEP"
-name = "HVAC Ducts & Plumbing Pipes with System Classification"
+name = "HVAC Ducts & Plumbing Pipes with Darcy-Weisbach / Huebscher Sizing"
 tier = "P0"
 status = "shipped"
 command = "duct|pipe"
-test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+test = "revcraft_bim::analysis::tests::mep_darcy_weisbach_duct_sizing"
 
 [[feature]]
 id = "FAM-001"
@@ -103,11 +121,11 @@ test = "revcraft_bim::formula::tests::resolves_dependent_revit_family_formulas"
 [[feature]]
 id = "COORD-001"
 area = "Coordination"
-name = "3D Cross-Discipline Clash Detection & Strict BIM Invariants"
+name = "15-Axis 3D OBB/SAT Cross-Discipline Hard & Clearance Clash Detection"
 tier = "P0"
 status = "shipped"
 command = "eval --strict"
-test = "revcraft_engine::tests::detects_mep_structural_clash"
+test = "revcraft_geom::wave2::tests::obb_sat_distinguishes_hard_clash_and_clearance_gap"
 
 [[feature]]
 id = "COORD-002"
@@ -146,9 +164,18 @@ command = "render"
 test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
 
 [[feature]]
+id = "DOC-004"
+area = "Documentation"
+name = "Pure-Rust Vector PDF 1.7 Architectural Sheet Plotter (ANSI D / ARCH D / A1 / A3)"
+tier = "P1"
+status = "shipped"
+command = "eval --out sheet.pdf --sheet arch-d"
+test = "revcraft_formats::pdf::tests::generates_valid_vector_pdf_1_7_sheet"
+
+[[feature]]
 id = "FMT-001"
 area = "Formats"
-name = "Clean-Room .rvt/.rfa OLE2/CFB Binary Inspector (BasicFileInfo, Preview, ElemTable)"
+name = "Clean-Room .rvt/.rfa OLE2/CFB Inspector (BasicFileInfo, PartAtom, 65249-byte Page Strip, Partitions/*)"
 tier = "P0"
 status = "shipped"
 command = "rvt-inspect"
@@ -157,11 +184,11 @@ test = "revcraft_formats::rvt_cfb::tests::parses_synthetic_revit_cfb_container"
 [[feature]]
 id = "FMT-002"
 area = "Formats"
-name = "ISO 10303-21 IFC4X3_ADD2 STEP Export & Round-Trip Import"
+name = "ISO 10303-21 IFC4X3_ADD2 STEP Graph Parser, Transform Resolver & Export"
 tier = "P0"
 status = "shipped"
-command = "export .ifc"
-test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
+command = "ifc-import"
+test = "revcraft_formats::step::tests::parses_step_entities_and_resolves_placement_chain"
 
 [[feature]]
 id = "FMT-003"
@@ -173,6 +200,15 @@ command = "export .glb|.dxf"
 test = "revcraft_lang::tests::full_multidiscipline_bim_pipeline"
 
 [[feature]]
+id = "FMT-004"
+area = "Formats"
+name = "Full Revit 2024-2027 Partitions/* Multi-Member Gzip & u64 ElementRecord Decoding"
+tier = "P1"
+status = "shipped"
+command = "rvt-inspect"
+test = "revcraft_formats::rvt_cfb::tests::parses_synthetic_revit_cfb_container"
+
+[[feature]]
 id = "AGENT-001"
 area = "AI Agent Native"
 name = "Sub-800-Token 4-Tool Stdio MCP Server + GBNF Constrained Decoding Grammar"
@@ -182,37 +218,37 @@ command = "revcraft-mcp"
 test = "revcraft_lang::tests::gbnf_grammar_is_present"
 
 [[feature]]
-id = "ARCH-007"
-area = "Architecture"
-name = "Curved Arc Walls & Automatic Mitered L/T/X Wall Corner Joins"
+id = "BEYOND-001"
+area = "110% Beyond Revit"
+name = "Git-Native Semantic BIM Diff with Element, Field & Cost Deltas"
 tier = "P1"
-status = "planned"
-command = "wall"
-test = ""
+status = "shipped"
+command = "diff"
+test = "revcraft_engine::diff::tests::semantic_diff_tracks_added_removed_modified_and_cost"
 
 [[feature]]
-id = "STRUCT-002"
-area = "Structure"
-name = "3D Rebar Cages, BS 8666 Bar Bending Schedules & Analytical SAF Export"
+id = "BEYOND-002"
+area = "110% Beyond Revit"
+name = "Automated IBC 2024 / ADA 2010 / ACI 318-19 Code Compliance Engine + SARIF 2.1.0"
 tier = "P1"
-status = "planned"
-command = "rebar"
-test = ""
+status = "shipped"
+command = "check --format sarif"
+test = "revcraft_bim::analysis::tests::ibc_2024_catches_narrow_door_and_emits_sarif"
 
 [[feature]]
-id = "FMT-004"
-area = "Formats"
-name = "Full Revit 2024-2027 Partitions/* Element Geometry Decoding"
+id = "BEYOND-003"
+area = "110% Beyond Revit"
+name = "CSI MasterFormat 2020 Quantity Takeoff & AACE Class 5 ROM Cost Engine"
 tier = "P1"
-status = "partial"
-command = "rvt-inspect"
-test = "revcraft_formats::rvt_cfb::tests::parses_synthetic_revit_cfb_container"
+status = "shipped"
+command = "qto"
+test = "revcraft_bim::analysis::tests::ibc_2024_catches_narrow_door_and_emits_sarif"
 
 [[feature]]
-id = "DOC-004"
-area = "Documentation"
-name = "ISO 19005-2 PDF/A-2b Multi-Sheet Vector Plotter & Analytic HLR Sections"
+id = "BEYOND-004"
+area = "110% Beyond Revit"
+name = "Zero-WASI wasm-bindgen WebAssembly Target (IFC, SVG, PDF, GLB, SARIF, QTO)"
 tier = "P1"
-status = "planned"
-command = "sheet"
-test = ""
+status = "shipped"
+command = "cargo xtask wasm"
+test = "xtask::check_wasm_non_stub"

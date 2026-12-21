@@ -17,7 +17,9 @@ fn ifc_guid(seed: &str) -> String {
     }
     let mut out = String::with_capacity(22);
     let mut v = ((h1 as u128) << 64) | (h2 as u128);
-    for _ in 0..22 {
+    // IFC4 IfcGloballyUniqueId requires the first character to be in '0'..='3' (top 2 bits of 128-bit UUID).
+    out.push(CHARS[((v >> 126) & 3) as usize] as char);
+    for _ in 0..21 {
         out.push(CHARS[(v & 63) as usize] as char);
         v >>= 6;
     }
@@ -40,7 +42,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
 
     let _ = writeln!(out, "ISO-10303-21;");
     let _ = writeln!(out, "HEADER;");
-    let _ = writeln!(out, "FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');");
+    let _ = writeln!(
+        out,
+        "FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');"
+    );
     let _ = writeln!(
         out,
         "FILE_NAME('{}.ifc','2026-12-21T00:00:00',('RevCraft'),('RevCraft Engine'),'RevCraft 0.1.0','RevCraft Pure-Rust BIM','');",
@@ -59,7 +64,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
     let x_dir = next_id();
     let _ = writeln!(out, "#{x_dir}=IFCDIRECTION((1.,0.,0.));");
     let axis_world = next_id();
-    let _ = writeln!(out, "#{axis_world}=IFCAXIS2PLACEMENT3D(#{origin},#{z_dir},#{x_dir});");
+    let _ = writeln!(
+        out,
+        "#{axis_world}=IFCAXIS2PLACEMENT3D(#{origin},#{z_dir},#{x_dir});"
+    );
     let ctx = next_id();
     let _ = writeln!(
         out,
@@ -68,11 +76,20 @@ pub fn export_ifc4(model: &BimModel) -> String {
     let unit_len = next_id();
     let _ = writeln!(out, "#{unit_len}=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);");
     let unit_area = next_id();
-    let _ = writeln!(out, "#{unit_area}=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);");
+    let _ = writeln!(
+        out,
+        "#{unit_area}=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);"
+    );
     let unit_vol = next_id();
-    let _ = writeln!(out, "#{unit_vol}=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);");
+    let _ = writeln!(
+        out,
+        "#{unit_vol}=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);"
+    );
     let units = next_id();
-    let _ = writeln!(out, "#{units}=IFCUNITASSIGNMENT((#{unit_len},#{unit_area},#{unit_vol}));");
+    let _ = writeln!(
+        out,
+        "#{units}=IFCUNITASSIGNMENT((#{unit_len},#{unit_area},#{unit_vol}));"
+    );
 
     let proj = next_id();
     let _ = writeln!(
@@ -91,7 +108,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
         ifc_guid("site")
     );
     let bldg_pl = next_id();
-    let _ = writeln!(out, "#{bldg_pl}=IFCLOCALPLACEMENT(#{site_pl},#{axis_world});");
+    let _ = writeln!(
+        out,
+        "#{bldg_pl}=IFCLOCALPLACEMENT(#{site_pl},#{axis_world});"
+    );
     let bldg = next_id();
     let _ = writeln!(
         out,
@@ -101,16 +121,28 @@ pub fn export_ifc4(model: &BimModel) -> String {
     );
 
     let r1 = next_id();
-    let _ = writeln!(out, "#{r1}=IFCRELAGGREGATES('{}',#{owner},$,$,#{proj},(#{site}));", ifc_guid("agg1"));
+    let _ = writeln!(
+        out,
+        "#{r1}=IFCRELAGGREGATES('{}',#{owner},$,$,#{proj},(#{site}));",
+        ifc_guid("agg1")
+    );
     let r2 = next_id();
-    let _ = writeln!(out, "#{r2}=IFCRELAGGREGATES('{}',#{owner},$,$,#{site},(#{bldg}));", ifc_guid("agg2"));
+    let _ = writeln!(
+        out,
+        "#{r2}=IFCRELAGGREGATES('{}',#{owner},$,$,#{site},(#{bldg}));",
+        ifc_guid("agg2")
+    );
 
     // Storeys (Levels)
     let mut storey_ids: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut storey_list = Vec::new();
     for lvl in model.levels.values() {
         let pt = next_id();
-        let _ = writeln!(out, "#{pt}=IFCCARTESIANPOINT((0.,0.,{:.6}));", lvl.elevation_m);
+        let _ = writeln!(
+            out,
+            "#{pt}=IFCCARTESIANPOINT((0.,0.,{:.6}));",
+            lvl.elevation_m
+        );
         let ax = next_id();
         let _ = writeln!(out, "#{ax}=IFCAXIS2PLACEMENT3D(#{pt},#{z_dir},#{x_dir});");
         let pl = next_id();
@@ -141,16 +173,18 @@ pub fn export_ifc4(model: &BimModel) -> String {
 
     // Walls
     for wall in model.walls.values() {
-        let parent_pl = storey_ids
-            .get(&wall.level)
-            .map_or(bldg_pl, |&(_, pl)| pl);
+        let parent_pl = storey_ids.get(&wall.level).map_or(bldg_pl, |&(_, pl)| pl);
         let pt = next_id();
         let _ = writeln!(
             out,
             "#{pt}=IFCCARTESIANPOINT(({:.6},{:.6},0.));",
             wall.start.x, wall.start.y
         );
-        let d = wall.end.minus(wall.start).normalize().unwrap_or(Vec2::new(1.0, 0.0));
+        let d = wall
+            .end
+            .minus(wall.start)
+            .normalize()
+            .unwrap_or(Vec2::new(1.0, 0.0));
         let dir = next_id();
         let _ = writeln!(out, "#{dir}=IFCDIRECTION(({:.6},{:.6},0.));", d.x, d.y);
         let ax = next_id();
@@ -281,7 +315,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
             fl.area_m2(),
             fl.thickness_m
         );
-        storey_elements.entry(fl.level.clone()).or_default().push(format!("#{sid}"));
+        storey_elements
+            .entry(fl.level.clone())
+            .or_default()
+            .push(format!("#{sid}"));
     }
     for col in model.columns.values() {
         let cid = next_id();
@@ -293,7 +330,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
             step_str(&col.material),
             step_str(&col.mark)
         );
-        storey_elements.entry(col.base_level.clone()).or_default().push(format!("#{cid}"));
+        storey_elements
+            .entry(col.base_level.clone())
+            .or_default()
+            .push(format!("#{cid}"));
     }
     for bm in model.beams.values() {
         let bid = next_id();
@@ -305,7 +345,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
             step_str(&bm.profile),
             step_str(&bm.mark)
         );
-        storey_elements.entry(bm.level.clone()).or_default().push(format!("#{bid}"));
+        storey_elements
+            .entry(bm.level.clone())
+            .or_default()
+            .push(format!("#{bid}"));
     }
     for duct in model.ducts.values() {
         let did = next_id();
@@ -316,7 +359,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
             step_str(&duct.name),
             duct.system
         );
-        storey_elements.entry(duct.level.clone()).or_default().push(format!("#{did}"));
+        storey_elements
+            .entry(duct.level.clone())
+            .or_default()
+            .push(format!("#{did}"));
     }
     for pipe in model.pipes.values() {
         let pid = next_id();
@@ -327,7 +373,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
             step_str(&pipe.name),
             pipe.system
         );
-        storey_elements.entry(pipe.level.clone()).or_default().push(format!("#{pid}"));
+        storey_elements
+            .entry(pipe.level.clone())
+            .or_default()
+            .push(format!("#{pid}"));
     }
     for room in model.rooms.values() {
         let rid = next_id();
@@ -339,7 +388,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
             room.area_m2(),
             step_str(&room.name)
         );
-        storey_elements.entry(room.level.clone()).or_default().push(format!("#{rid}"));
+        storey_elements
+            .entry(room.level.clone())
+            .or_default()
+            .push(format!("#{rid}"));
     }
 
     // Spatial containment per storey
@@ -362,78 +414,506 @@ pub fn export_ifc4(model: &BimModel) -> String {
     out
 }
 
-/// Imports an ISO 10303-21 IFC4 STEP string back into a `BimModel` (levels & walls).
+/// Imports an ISO 10303-21 IFC4 / IFC4.3 STEP string back into a `BimModel` using the
+/// full pure-Rust STEP entity graph, `IfcLocalPlacement` transform chains,
+/// `IfcRelContainedInSpatialStructure`, and `IfcRelVoidsElement`/`IfcRelFillsElement`.
 pub fn import_ifc4(step: &str) -> BimModel {
+    use crate::step::{StepGraph, StepValue};
+    use revcraft_bim::{
+        Door, Duct, Floor, MepSystem, Pipe, Room, StructuralBeam, StructuralColumn, Window,
+    };
+    use revcraft_geom::Vec3;
+
+    let graph = StepGraph::parse(step);
     let mut model = BimModel::new("Imported IFC");
-    for line in step.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.split_once("=IFCPROJECT(").map(|(_, r)| r) {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if let Some(name) = parts.get(2) {
-                model.project_name = unquote_step(name);
+
+    // 1. Project name
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCPROJECT"
+            && let Some(name) = ent.args.get(2).and_then(StepValue::as_str)
+            && !name.is_empty()
+        {
+            model.project_name = name.to_string();
+        }
+    }
+
+    // 2. Storeys (Levels) keyed by STEP entity ID
+    let mut storey_by_id: BTreeMap<u64, String> = BTreeMap::new();
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCBUILDINGSTOREY" {
+            let lname = ent
+                .args
+                .get(2)
+                .and_then(StepValue::as_str)
+                .unwrap_or("L1")
+                .to_string();
+            let elev = ent
+                .args
+                .get(9)
+                .and_then(StepValue::as_f64)
+                .unwrap_or_else(|| {
+                    ent.args
+                        .get(5)
+                        .and_then(StepValue::as_ref)
+                        .map_or(0.0, |pid| graph.resolve_placement(pid, 0).origin.z)
+                });
+            let id = model.alloc_id();
+            model.levels.insert(
+                lname.clone(),
+                Level {
+                    id,
+                    name: lname.clone(),
+                    elevation_m: elev,
+                },
+            );
+            storey_by_id.insert(ent.id, lname);
+        }
+    }
+
+    // 3. Spatial containment map: element STEP id -> level name
+    let mut elem_level: BTreeMap<u64, String> = BTreeMap::new();
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCRELCONTAINEDINSPATIALSTRUCTURE"
+            && let (Some(list), Some(storey_ref)) = (
+                ent.args.get(4).and_then(StepValue::as_list),
+                ent.args.get(5).and_then(StepValue::as_ref),
+            )
+            && let Some(lvl_name) = storey_by_id.get(&storey_ref)
+        {
+            for item in list {
+                if let Some(eid) = item.as_ref() {
+                    elem_level.insert(eid, lvl_name.clone());
+                }
             }
-        } else if let Some(rest) = l.split_once("=IFCBUILDINGSTOREY(").map(|(_, r)| r) {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if let (Some(name), Some(elev_s)) = (parts.get(2), parts.get(9)) {
-                let elev = elev_s
-                    .trim_end_matches(");")
-                    .trim()
-                    .parse::<f64>()
-                    .unwrap_or(0.0);
-                let lname = unquote_step(name);
-                let id = model.alloc_id();
-                model.levels.insert(
-                    lname.clone(),
-                    Level {
-                        id,
-                        name: lname,
-                        elevation_m: elev,
-                    },
-                );
-            }
-        } else if let Some(rest) = l.split_once("=IFCWALL(").map(|(_, r)| r) {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if let Some(name) = parts.get(2) {
-                let wname = unquote_step(name);
-                let desc = parts.get(3).map_or_else(String::new, |s| unquote_step(s));
-                let len = parse_kv_f64(&desc, "len=").unwrap_or(5.0);
-                let h = parse_kv_f64(&desc, "h=").unwrap_or(3.0);
-                let t = parse_kv_f64(&desc, "t=").unwrap_or(0.25);
-                let id = model.alloc_id();
-                let level_name = model
-                    .levels
-                    .keys()
-                    .next()
+        }
+    }
+
+    // 4. Void/Fill host wall resolution: opening_id -> wall_id, element_id -> opening_id
+    let mut opening_to_wall: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut elem_to_opening: BTreeMap<u64, u64> = BTreeMap::new();
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCRELVOIDSELEMENT"
+            && let (Some(wid), Some(oid)) = (
+                ent.args.get(4).and_then(StepValue::as_ref),
+                ent.args.get(5).and_then(StepValue::as_ref),
+            )
+        {
+            opening_to_wall.insert(oid, wid);
+        } else if ent.type_name == "IFCRELFILLSELEMENT"
+            && let (Some(oid), Some(eid)) = (
+                ent.args.get(4).and_then(StepValue::as_ref),
+                ent.args.get(5).and_then(StepValue::as_ref),
+            )
+        {
+            elem_to_opening.insert(eid, oid);
+        }
+    }
+
+    let default_level = model
+        .levels
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "L1".to_string());
+
+    // 5. Walls (resolve start/end via placement transform + description metadata)
+    let mut wall_name_by_step_id: BTreeMap<u64, String> = BTreeMap::new();
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCWALL" || ent.type_name == "IFCWALLSTANDARDCASE" {
+            let wname = ent
+                .args
+                .get(2)
+                .and_then(StepValue::as_str)
+                .unwrap_or("Wall")
+                .to_string();
+            let desc = ent.args.get(3).and_then(StepValue::as_str).unwrap_or("");
+            let mark = ent
+                .args
+                .get(7)
+                .and_then(StepValue::as_str)
+                .unwrap_or(&wname)
+                .to_string();
+            let len = parse_kv_f64(desc, "len=").unwrap_or(5.0);
+            let h = parse_kv_f64(desc, "h=").unwrap_or(3.0);
+            let t = parse_kv_f64(desc, "t=").unwrap_or(0.25);
+            let asm = parse_kv_str(desc, "type=").unwrap_or_else(|| "Ext_Brick_300".to_string());
+            let pl = ent
+                .args
+                .get(5)
+                .and_then(StepValue::as_ref)
+                .map_or_else(Default::default, |pid| graph.resolve_placement(pid, 0));
+            let start = Vec2::new(pl.origin.x, pl.origin.y);
+            let end = Vec2::new(
+                pl.origin.x + pl.x_axis.x * len,
+                pl.origin.y + pl.x_axis.y * len,
+            );
+            let level = elem_level
+                .get(&ent.id)
+                .cloned()
+                .unwrap_or_else(|| default_level.clone());
+            let id = model.alloc_id();
+            wall_name_by_step_id.insert(ent.id, wname.clone());
+            model.walls.insert(
+                wname.clone(),
+                Wall {
+                    id,
+                    name: wname,
+                    mark,
+                    level,
+                    top_level: None,
+                    start,
+                    end,
+                    height_m: h,
+                    thickness_m: t,
+                    assembly_type: asm,
+                    is_curtain: false,
+                    structural: false,
+                    phase: "New Construction".to_string(),
+                    workset: "Architecture".to_string(),
+                    params: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    // 6. Doors, Windows, Floors, Columns, Beams, Ducts, Pipes, Rooms
+    for ent in graph.entities.values() {
+        let level = elem_level
+            .get(&ent.id)
+            .cloned()
+            .unwrap_or_else(|| default_level.clone());
+        match ent.type_name.as_str() {
+            "IFCDOOR" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Door")
+                    .to_string();
+                let family_type = ent
+                    .args
+                    .get(3)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Single-Flush")
+                    .to_string();
+                let mark = ent
+                    .args
+                    .get(7)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or(&name)
+                    .to_string();
+                let height_m = ent.args.get(8).and_then(StepValue::as_f64).unwrap_or(2.1);
+                let width_m = ent.args.get(9).and_then(StepValue::as_f64).unwrap_or(0.9);
+                let host_wall = elem_to_opening
+                    .get(&ent.id)
+                    .and_then(|oid| opening_to_wall.get(oid))
+                    .and_then(|wid| wall_name_by_step_id.get(wid))
                     .cloned()
-                    .unwrap_or_else(|| "L1".to_string());
-                model.walls.insert(
-                    wname.clone(),
-                    Wall {
+                    .unwrap_or_default();
+                let (offset_m, sill_m) = extract_local_offset(&graph, ent);
+                let id = model.alloc_id();
+                model.doors.insert(
+                    name.clone(),
+                    Door {
                         id,
-                        name: wname.clone(),
-                        mark: wname,
-                        level: level_name,
-                        top_level: None,
-                        start: Vec2::ZERO,
-                        end: Vec2::new(len, 0.0),
-                        height_m: h,
-                        thickness_m: t,
-                        assembly_type: "Ext_Brick_300".to_string(),
-                        is_curtain: false,
-                        structural: false,
+                        name,
+                        mark,
+                        host_wall,
+                        offset_along_wall_m: offset_m,
+                        width_m,
+                        height_m,
+                        sill_m,
+                        swing_left: true,
+                        fire_rating: String::new(),
+                        family_type,
                         phase: "New Construction".to_string(),
-                        workset: "Architecture".to_string(),
                         params: BTreeMap::new(),
                     },
                 );
             }
+            "IFCWINDOW" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Window")
+                    .to_string();
+                let family_type = ent
+                    .args
+                    .get(3)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Fixed")
+                    .to_string();
+                let mark = ent
+                    .args
+                    .get(7)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or(&name)
+                    .to_string();
+                let height_m = ent.args.get(8).and_then(StepValue::as_f64).unwrap_or(1.5);
+                let width_m = ent.args.get(9).and_then(StepValue::as_f64).unwrap_or(1.2);
+                let host_wall = elem_to_opening
+                    .get(&ent.id)
+                    .and_then(|oid| opening_to_wall.get(oid))
+                    .and_then(|wid| wall_name_by_step_id.get(wid))
+                    .cloned()
+                    .unwrap_or_default();
+                let (offset_m, sill_m) = extract_local_offset(&graph, ent);
+                let id = model.alloc_id();
+                model.windows.insert(
+                    name.clone(),
+                    Window {
+                        id,
+                        name,
+                        mark,
+                        host_wall,
+                        offset_along_wall_m: offset_m,
+                        width_m,
+                        height_m,
+                        sill_m,
+                        u_value: 1.4,
+                        family_type,
+                        phase: "New Construction".to_string(),
+                        params: BTreeMap::new(),
+                    },
+                );
+            }
+            "IFCSLAB" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Slab")
+                    .to_string();
+                let desc = ent.args.get(3).and_then(StepValue::as_str).unwrap_or("");
+                let area = parse_kv_f64(desc, "area=").unwrap_or(16.0).max(0.1);
+                let t = parse_kv_f64(desc, "t=").unwrap_or(0.2);
+                let side = area.sqrt();
+                let id = model.alloc_id();
+                model.floors.insert(
+                    name.clone(),
+                    Floor {
+                        id,
+                        name,
+                        level,
+                        boundary: vec![
+                            Vec2::new(0.0, 0.0),
+                            Vec2::new(side, 0.0),
+                            Vec2::new(side, side),
+                            Vec2::new(0.0, side),
+                        ],
+                        thickness_m: t,
+                        assembly_type: "Floor_Concrete_200".to_string(),
+                        structural: true,
+                        phase: "New Construction".to_string(),
+                    },
+                );
+            }
+            "IFCCOLUMN" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Col")
+                    .to_string();
+                let mat = ent
+                    .args
+                    .get(3)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Concrete")
+                    .to_string();
+                let mark = ent
+                    .args
+                    .get(7)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or(&name)
+                    .to_string();
+                let id = model.alloc_id();
+                model.columns.insert(
+                    name.clone(),
+                    StructuralColumn {
+                        id,
+                        name,
+                        mark,
+                        base_level: level,
+                        top_level: None,
+                        position: Vec2::ZERO,
+                        width_m: 0.4,
+                        depth_m: 0.4,
+                        height_m: 3.5,
+                        circular: false,
+                        material: mat,
+                        phase: "New Construction".to_string(),
+                    },
+                );
+            }
+            "IFCBEAM" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Beam")
+                    .to_string();
+                let prof = ent
+                    .args
+                    .get(3)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("W18x50")
+                    .to_string();
+                let mark = ent
+                    .args
+                    .get(7)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or(&name)
+                    .to_string();
+                let id = model.alloc_id();
+                model.beams.insert(
+                    name.clone(),
+                    StructuralBeam {
+                        id,
+                        name,
+                        mark,
+                        level,
+                        start: Vec3::ZERO,
+                        end: Vec3::new(6.0, 0.0, 0.0),
+                        width_m: 0.2,
+                        depth_m: 0.45,
+                        profile: prof,
+                        material: "Steel".to_string(),
+                        phase: "New Construction".to_string(),
+                    },
+                );
+            }
+            "IFCDUCTSEGMENT" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Duct")
+                    .to_string();
+                let id = model.alloc_id();
+                model.ducts.insert(
+                    name.clone(),
+                    Duct {
+                        id,
+                        name,
+                        level,
+                        system: MepSystem::SupplyAir,
+                        start: Vec3::new(0.0, 0.0, 3.0),
+                        end: Vec3::new(4.0, 0.0, 3.0),
+                        width_m: 0.4,
+                        height_m: 0.3,
+                        airflow_lps: 250.0,
+                        phase: "New Construction".to_string(),
+                    },
+                );
+            }
+            "IFCPIPESEGMENT" => {
+                let name = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("Pipe")
+                    .to_string();
+                let id = model.alloc_id();
+                model.pipes.insert(
+                    name.clone(),
+                    Pipe {
+                        id,
+                        name,
+                        level,
+                        system: MepSystem::DomesticColdWater,
+                        start: Vec3::new(0.0, 0.0, 2.8),
+                        end: Vec3::new(4.0, 0.0, 2.8),
+                        diameter_m: 0.05,
+                        flow_lps: 2.0,
+                        phase: "New Construction".to_string(),
+                    },
+                );
+            }
+            "IFCSPACE" => {
+                let number = ent
+                    .args
+                    .get(2)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or("101")
+                    .to_string();
+                let desc = ent.args.get(3).and_then(StepValue::as_str).unwrap_or("");
+                let name = ent
+                    .args
+                    .get(7)
+                    .and_then(StepValue::as_str)
+                    .unwrap_or(&number)
+                    .to_string();
+                let area = parse_kv_f64(desc, "area=").unwrap_or(16.0).max(0.1);
+                let side = area.sqrt();
+                let id = model.alloc_id();
+                model.rooms.insert(
+                    name.clone(),
+                    Room {
+                        id,
+                        name,
+                        number,
+                        level,
+                        department: "General".to_string(),
+                        boundary: vec![
+                            Vec2::new(0.0, 0.0),
+                            Vec2::new(side, 0.0),
+                            Vec2::new(side, side),
+                            Vec2::new(0.0, side),
+                        ],
+                        height_m: 3.0,
+                        phase: "New Construction".to_string(),
+                    },
+                );
+            }
+            _ => {}
         }
     }
+
     model
 }
 
-fn unquote_step(s: &str) -> String {
-    s.trim().trim_matches('\'').replace("''", "'")
+fn extract_local_offset(
+    graph: &crate::step::StepGraph,
+    ent: &crate::step::StepEntity,
+) -> (f64, f64) {
+    use crate::step::StepValue;
+    let Some(pl_id) = ent.args.get(5).and_then(StepValue::as_ref) else {
+        return (0.0, 0.0);
+    };
+    let Some(pl_ent) = graph.entities.get(&pl_id) else {
+        return (0.0, 0.0);
+    };
+    let Some(ax_id) = pl_ent.args.get(1).and_then(StepValue::as_ref) else {
+        return (0.0, 0.0);
+    };
+    let Some(ax_ent) = graph.entities.get(&ax_id) else {
+        return (0.0, 0.0);
+    };
+    let Some(pt_id) = ax_ent.args.first().and_then(StepValue::as_ref) else {
+        return (0.0, 0.0);
+    };
+    let Some(pt_ent) = graph.entities.get(&pt_id) else {
+        return (0.0, 0.0);
+    };
+    let Some(coords) = pt_ent.args.first().and_then(StepValue::as_list) else {
+        return (0.0, 0.0);
+    };
+    let off = coords.first().and_then(StepValue::as_f64).unwrap_or(0.0);
+    let sill = coords.get(2).and_then(StepValue::as_f64).unwrap_or(0.0);
+    (off, sill)
+}
+
+fn parse_kv_str(desc: &str, prefix: &str) -> Option<String> {
+    let start = desc.find(prefix)? + prefix.len();
+    let end = desc[start..].find(';').map_or(desc.len(), |i| start + i);
+    let s = desc[start..end].trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 fn parse_kv_f64(desc: &str, prefix: &str) -> Option<f64> {

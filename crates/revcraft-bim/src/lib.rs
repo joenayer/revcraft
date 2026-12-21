@@ -2,6 +2,7 @@
 //! Covers Datum, Architectural, Structural, MEP, Parametric Families, Phases,
 //! Worksets, Views, Schedules, Sheets, and watertight 3D geometry generation.
 
+pub mod analysis;
 pub mod formula;
 
 use revcraft_geom::{
@@ -362,10 +363,7 @@ impl Room {
             return Vec2::ZERO;
         }
         let n = self.boundary.len() as f64;
-        let sum = self
-            .boundary
-            .iter()
-            .fold(Vec2::ZERO, |acc, &p| acc.plus(p));
+        let sum = self.boundary.iter().fold(Vec2::ZERO, |acc, &p| acc.plus(p));
         sum.scale(1.0 / n)
     }
 }
@@ -727,16 +725,12 @@ impl BimModel {
                 let z0 = self.level_elevation(&wall.level).unwrap_or(0.0) + d.sill_m;
                 if let Some(dir) = wall.end.minus(wall.start).normalize() {
                     let p0 = wall.start.plus(dir.scale(d.offset_along_wall_m));
-                    let p1 = wall.start.plus(dir.scale(d.offset_along_wall_m + d.width_m));
-                    let mesh = PolyMesh::wall_with_openings(
-                        p0,
-                        p1,
-                        0.045,
-                        z0,
-                        z0 + d.height_m,
-                        &[],
-                    )
-                    .with_color(Category::Doors.default_color());
+                    let p1 = wall
+                        .start
+                        .plus(dir.scale(d.offset_along_wall_m + d.width_m));
+                    let mesh =
+                        PolyMesh::wall_with_openings(p0, p1, 0.045, z0, z0 + d.height_m, &[])
+                            .with_color(Category::Doors.default_color());
                     out.push((d.name.clone(), Category::Doors, d.id, mesh));
                 }
             }
@@ -748,16 +742,11 @@ impl BimModel {
                 let z0 = self.level_elevation(&wall.level).unwrap_or(0.0) + w.sill_m;
                 if let Some(dir) = wall.end.minus(wall.start).normalize() {
                     let p0 = wall.start.plus(dir.scale(w.offset_along_wall_m));
-                    let p1 = wall.start.plus(dir.scale(w.offset_along_wall_m + w.width_m));
-                    let mesh = PolyMesh::wall_with_openings(
-                        p0,
-                        p1,
-                        0.03,
-                        z0,
-                        z0 + w.height_m,
-                        &[],
-                    )
-                    .with_color(Category::Windows.default_color());
+                    let p1 = wall
+                        .start
+                        .plus(dir.scale(w.offset_along_wall_m + w.width_m));
+                    let mesh = PolyMesh::wall_with_openings(p0, p1, 0.03, z0, z0 + w.height_m, &[])
+                        .with_color(Category::Windows.default_color());
                     out.push((w.name.clone(), Category::Windows, w.id, mesh));
                 }
             }
@@ -793,9 +782,8 @@ impl BimModel {
         for st in self.stairs.values() {
             let z0 = self.level_elevation(&st.base_level).unwrap_or(0.0);
             let z1 = self.level_elevation(&st.top_level).unwrap_or(z0 + 3.0);
-            let mesh =
-                PolyMesh::stair_flight_mesh(st.start, st.end, st.width_m, z0, z1, st.risers)
-                    .with_color(Category::Stairs.default_color());
+            let mesh = PolyMesh::stair_flight_mesh(st.start, st.end, st.width_m, z0, z1, st.risers)
+                .with_color(Category::Stairs.default_color());
             out.push((st.name.clone(), Category::Stairs, st.id, mesh));
         }
 
@@ -924,8 +912,15 @@ impl BimModel {
         match kind.trim().to_ascii_lowercase().as_str() {
             "walls" | "wall" => {
                 let headers = vec![
-                    "Mark", "Name", "Level", "Type", "Length (m)", "Height (m)", "Net Area (m2)",
-                    "R-Value", "Est Cost ($)",
+                    "Mark",
+                    "Name",
+                    "Level",
+                    "Type",
+                    "Length (m)",
+                    "Height (m)",
+                    "Net Area (m2)",
+                    "R-Value",
+                    "Est Cost ($)",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -965,7 +960,13 @@ impl BimModel {
             }
             "doors" | "door" => {
                 let headers = vec![
-                    "Mark", "Name", "Host Wall", "Type", "Width (m)", "Height (m)", "Fire Rating",
+                    "Mark",
+                    "Name",
+                    "Host Wall",
+                    "Type",
+                    "Width (m)",
+                    "Height (m)",
+                    "Fire Rating",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -989,7 +990,13 @@ impl BimModel {
             }
             "windows" | "window" => {
                 let headers = vec![
-                    "Mark", "Name", "Host Wall", "Type", "Width (m)", "Height (m)", "Sill (m)",
+                    "Mark",
+                    "Name",
+                    "Host Wall",
+                    "Type",
+                    "Width (m)",
+                    "Height (m)",
+                    "Sill (m)",
                     "U-Value",
                 ]
                 .into_iter()
@@ -1015,7 +1022,12 @@ impl BimModel {
             }
             "rooms" | "room" => {
                 let headers = vec![
-                    "Number", "Name", "Level", "Department", "Area (m2)", "Perimeter (m)",
+                    "Number",
+                    "Name",
+                    "Level",
+                    "Department",
+                    "Area (m2)",
+                    "Perimeter (m)",
                     "Volume (m3)",
                 ]
                 .into_iter()
@@ -1039,10 +1051,17 @@ impl BimModel {
                 (headers, rows)
             }
             "mep" => {
-                let headers = vec!["Category", "Name", "Level", "System", "Length (m)", "Flow (L/s)"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect();
+                let headers = vec![
+                    "Category",
+                    "Name",
+                    "Level",
+                    "System",
+                    "Length (m)",
+                    "Flow (L/s)",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect();
                 let mut rows = Vec::new();
                 for d in self.ducts.values() {
                     rows.push(vec![

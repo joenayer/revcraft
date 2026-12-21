@@ -163,13 +163,7 @@ pub fn export_obj(model: &BimModel) -> String {
             let _ = writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z);
         }
         for &[a, b, c] in &mesh.triangles {
-            let _ = writeln!(
-                out,
-                "f {} {} {}",
-                a + v_offset,
-                b + v_offset,
-                c + v_offset
-            );
+            let _ = writeln!(out, "f {} {} {}", a + v_offset, b + v_offset, c + v_offset);
         }
         v_offset += mesh.vertices.len() as u32;
     }

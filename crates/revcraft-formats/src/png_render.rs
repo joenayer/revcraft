@@ -45,8 +45,13 @@ pub fn render_model_png(model: &BimModel, size: u32, view: RenderView) -> Vec<u8
 
     let (cam_right, cam_up, cam_fwd) = match view {
         RenderView::Iso => {
-            let fwd = Vec3::new(-1.0, 1.0, -0.82).normalize().unwrap_or(Vec3::new(0.0, 0.0, -1.0));
-            let right = fwd.cross(Vec3::new(0.0, 0.0, 1.0)).normalize().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+            let fwd = Vec3::new(-1.0, 1.0, -0.82)
+                .normalize()
+                .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+            let right = fwd
+                .cross(Vec3::new(0.0, 0.0, 1.0))
+                .normalize()
+                .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
             let up = right.cross(fwd);
             (right, up, fwd)
         }
@@ -67,7 +72,9 @@ pub fn render_model_png(model: &BimModel, size: u32, view: RenderView) -> Vec<u8
         ),
     };
 
-    let light_dir = Vec3::new(0.45, -0.55, 0.70).normalize().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let light_dir = Vec3::new(0.45, -0.55, 0.70)
+        .normalize()
+        .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let project = |p: Vec3| -> Vec3 {
         let d = p.minus(center);
         let sx = (w as f64) * 0.5 + d.dot(cam_right) * scale;

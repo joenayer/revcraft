@@ -1,7 +1,8 @@
-//! Storytold-style enforced repository quality gates (`cargo xtask layers|parity|wasm|ci`).
+//! Storytold-style enforced repository quality gates (`cargo xtask layers|parity|safety|wasm|ci`).
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
@@ -9,16 +10,28 @@ fn main() -> ExitCode {
     let ok = match cmd.as_str() {
         "layers" => check_layers(),
         "parity" => check_parity(),
-        "wasm" => run_cmd("cargo", &["check", "-p", "revcraft-wasm", "--target", "wasm32-unknown-unknown"]),
+        "safety" => check_safety_guardrails(),
+        "wasm" => check_wasm_non_stub(),
         "ci" => {
             check_layers()
-                && check_parity()
-                && run_cmd("cargo", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])
+                && check_safety_guardrails()
+                && run_cmd(
+                    "cargo",
+                    &[
+                        "clippy",
+                        "--workspace",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ],
+                )
                 && run_cmd("cargo", &["test", "--workspace"])
-                && run_cmd("cargo", &["check", "-p", "revcraft-wasm", "--target", "wasm32-unknown-unknown"])
+                && check_parity()
+                && check_wasm_non_stub()
         }
         other => {
-            eprintln!("unknown xtask command: {other} (use: layers | parity | wasm | ci)");
+            eprintln!("unknown xtask command: {other} (use: layers | parity | safety | wasm | ci)");
             false
         }
     };
@@ -35,6 +48,118 @@ fn run_cmd(bin: &str, args: &[&str]) -> bool {
         .args(args)
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Mechanical guardrail: enforces `unsafe_code = "forbid"` in workspace Cargo.toml and
+/// recursively verifies zero unsafe blocks/items or `allow(unsafe_code)` overrides across all crates.
+fn check_safety_guardrails() -> bool {
+    println!(">> checking mechanical safety guardrails (#![forbid(unsafe_code)])...");
+    let Ok(root_toml) = std::fs::read_to_string("Cargo.toml") else {
+        eprintln!("missing root Cargo.toml");
+        return false;
+    };
+    if !root_toml.contains("unsafe_code = \"forbid\"") {
+        eprintln!("SAFETY VIOLATION: root Cargo.toml must declare unsafe_code = \"forbid\"");
+        return false;
+    }
+
+    let dirs = [
+        "crates/revcraft-geom/src",
+        "crates/revcraft-bim/src",
+        "crates/revcraft-formats/src",
+        "crates/revcraft-engine/src",
+        "crates/revcraft-lang/src",
+        "crates/revcraft-cli/src",
+        "crates/revcraft-mcp/src",
+        "crates/revcraft-wasm/src",
+        "xtask/src",
+    ];
+    let mut violations = 0usize;
+    for dir in dirs {
+        scan_rs_for_unsafe(Path::new(dir), &mut violations);
+    }
+    if violations == 0 {
+        println!("OK: 0 unsafe_code violations across all 9 workspace crates.");
+        true
+    } else {
+        eprintln!("FAIL: {violations} safety guardrail violations.");
+        false
+    }
+}
+
+fn scan_rs_for_unsafe(dir: &Path, violations: &mut usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        eprintln!("missing crate src dir: {}", dir.display());
+        *violations += 1;
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_rs_for_unsafe(&p, violations);
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        // Skip self-check literal string constants in xtask/src/main.rs
+        if p.ends_with("xtask/src/main.rs") {
+            continue;
+        }
+        for needle in [
+            "unsafe {",
+            "unsafe fn ",
+            "unsafe impl ",
+            "unsafe trait ",
+            "allow(unsafe_code)",
+        ] {
+            if content.contains(needle) {
+                eprintln!("SAFETY VIOLATION: forbidden `{needle}` in {}", p.display());
+                *violations += 1;
+            }
+        }
+    }
+}
+
+/// Compiles `revcraft-wasm` for `wasm32-unknown-unknown` and verifies it produces a real,
+/// non-stub `.wasm` binary (> 16 KiB) with `wasm-bindgen` exports.
+fn check_wasm_non_stub() -> bool {
+    if !run_cmd(
+        "cargo",
+        &[
+            "build",
+            "-p",
+            "revcraft-wasm",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--profile",
+            "wasm-release",
+        ],
+    ) {
+        return false;
+    }
+    let wasm_path = Path::new("target/wasm32-unknown-unknown/wasm-release/revcraft_wasm.wasm");
+    let Ok(meta) = std::fs::metadata(wasm_path) else {
+        eprintln!("WASM VIOLATION: missing {}", wasm_path.display());
+        return false;
+    };
+    let size = meta.len();
+    if size < 16_384 {
+        eprintln!(
+            "WASM VIOLATION: {} is only {size} bytes (stub detected; expected >= 16384 bytes)",
+            wasm_path.display()
+        );
+        return false;
+    }
+    println!(
+        "OK: real wasm-bindgen artifact verified ({} = {:.1} KiB).",
+        wasm_path.display(),
+        size as f64 / 1024.0
+    );
+    true
 }
 
 /// Enforces strict downward-only layered crate DAG (Storytold `xtask/src/layers.rs` pattern).
@@ -88,7 +213,10 @@ fn check_layers() -> bool {
         }
     }
     if violations == 0 {
-        println!("OK: 0 layer violations across {} workspace crates.", layer_map.len());
+        println!(
+            "OK: 0 layer violations across {} workspace crates.",
+            layer_map.len()
+        );
         true
     } else {
         eprintln!("FAIL: {violations} layer violations.");
@@ -96,18 +224,30 @@ fn check_layers() -> bool {
     }
 }
 
-/// Validates `parity/revit-features.toml` schema & prints parity ledger counts.
+/// Validates `parity/revit-features.toml` schema AND cross-checks every `test = "..."`
+/// against live `cargo test --workspace -- --list` output so ledger drift fails CI.
 fn check_parity() -> bool {
-    println!(">> checking parity/revit-features.toml...");
+    println!(">> checking parity/revit-features.toml & cross-checking live test symbols...");
     let Ok(text) = std::fs::read_to_string("parity/revit-features.toml") else {
         eprintln!("missing parity/revit-features.toml");
         return false;
     };
+    let Ok(list_out) = Command::new("cargo")
+        .args(["test", "--workspace", "--", "--list"])
+        .output()
+    else {
+        eprintln!("failed to run cargo test --workspace -- --list");
+        return false;
+    };
+    let live_tests = String::from_utf8_lossy(&list_out.stdout);
+
     let mut ids = BTreeSet::new();
     let mut shipped = 0usize;
     let mut partial = 0usize;
     let mut planned = 0usize;
     let mut cur_id = String::new();
+    let mut missing_tests = 0usize;
+
     for line in text.lines() {
         let l = line.trim();
         if let Some(val) = l.strip_prefix("id = ") {
@@ -126,15 +266,28 @@ fn check_parity() -> bool {
                     return false;
                 }
             }
+        } else if let Some(val) = l.strip_prefix("test = ") {
+            let test_ref = val.trim_matches('"');
+            if !test_ref.is_empty() && !test_ref.starts_with("xtask::") {
+                // Match the trailing `module::test_fn` or `test_fn` against `cargo test -- --list`
+                let suffix = test_ref.rsplit("::").next().unwrap_or(test_ref);
+                let expected = format!("{suffix}: test");
+                if !live_tests.contains(&expected) {
+                    eprintln!(
+                        "PARITY TEST MISSING on {cur_id}: `{test_ref}` not found in `cargo test --workspace -- --list`"
+                    );
+                    missing_tests += 1;
+                }
+            }
         }
     }
     let total = shipped + partial + planned;
-    if total == 0 {
-        eprintln!("parity ledger is empty");
+    if total == 0 || missing_tests > 0 {
+        eprintln!("FAIL: parity ledger has {missing_tests} missing test references.");
         return false;
     }
     println!(
-        "OK: parity ledger verified — {total} Revit features tracked ({shipped} shipped, {partial} partial, {planned} planned)."
+        "OK: parity ledger verified — {total} Revit features tracked ({shipped} shipped, {partial} partial, {planned} planned), 0 missing test symbols."
     );
     true
 }

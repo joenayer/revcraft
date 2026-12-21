@@ -126,7 +126,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, FormulaError> {
             i += 1;
             continue;
         }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit()) {
+        if c.is_ascii_digit()
+            || (c == '.' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit())
+        {
             let start = i;
             while i < bytes.len() && ((bytes[i] as char).is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
@@ -373,7 +375,10 @@ mod tests {
         let formulas = BTreeMap::from([
             ("Height".to_string(), "Width * 1.5".to_string()),
             ("Area".to_string(), "Width * Height".to_string()),
-            ("FrameCount".to_string(), "if(Width > 1.0, 2, 1)".to_string()),
+            (
+                "FrameCount".to_string(),
+                "if(Width > 1.0, 2, 1)".to_string(),
+            ),
         ]);
         solve_formulas(&formulas, &mut vars).unwrap();
         assert!((vars["Height"] - 1.8).abs() < 1e-9);

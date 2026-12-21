@@ -1,8 +1,11 @@
 //! Layer 3: Transactional CoW BIM Engine (`Arc<BimModel>`), Strict BIM Invariant
 //! & Clash Detector, Semantic Selectors, Filesystem Sandbox Guard, and Compact Observations.
 
+pub mod diff;
+
 use revcraft_bim::{BimModel, Category};
-use revcraft_formats::{dxf, export_schedule_csv, glb, ifc, png_render, svg};
+use revcraft_formats::{dxf, export_schedule_csv, glb, ifc, pdf, png_render, svg};
+use revcraft_geom::{Obb3, obb_sat_distance};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -243,19 +246,64 @@ impl Session {
         }
         if let Some(lvl) = q.strip_prefix("level:") {
             let mut out = Vec::new();
-            out.extend(m.walls.values().filter(|x| x.level == lvl).map(|x| format!("Wall:{}", x.name)));
-            out.extend(m.floors.values().filter(|x| x.level == lvl).map(|x| format!("Floor:{}", x.name)));
-            out.extend(m.rooms.values().filter(|x| x.level == lvl).map(|x| format!("Room:{}", x.name)));
-            out.extend(m.columns.values().filter(|x| x.base_level == lvl).map(|x| format!("Column:{}", x.name)));
-            out.extend(m.beams.values().filter(|x| x.level == lvl).map(|x| format!("Beam:{}", x.name)));
-            out.extend(m.ducts.values().filter(|x| x.level == lvl).map(|x| format!("Duct:{}", x.name)));
-            out.extend(m.pipes.values().filter(|x| x.level == lvl).map(|x| format!("Pipe:{}", x.name)));
+            out.extend(
+                m.walls
+                    .values()
+                    .filter(|x| x.level == lvl)
+                    .map(|x| format!("Wall:{}", x.name)),
+            );
+            out.extend(
+                m.floors
+                    .values()
+                    .filter(|x| x.level == lvl)
+                    .map(|x| format!("Floor:{}", x.name)),
+            );
+            out.extend(
+                m.rooms
+                    .values()
+                    .filter(|x| x.level == lvl)
+                    .map(|x| format!("Room:{}", x.name)),
+            );
+            out.extend(
+                m.columns
+                    .values()
+                    .filter(|x| x.base_level == lvl)
+                    .map(|x| format!("Column:{}", x.name)),
+            );
+            out.extend(
+                m.beams
+                    .values()
+                    .filter(|x| x.level == lvl)
+                    .map(|x| format!("Beam:{}", x.name)),
+            );
+            out.extend(
+                m.ducts
+                    .values()
+                    .filter(|x| x.level == lvl)
+                    .map(|x| format!("Duct:{}", x.name)),
+            );
+            out.extend(
+                m.pipes
+                    .values()
+                    .filter(|x| x.level == lvl)
+                    .map(|x| format!("Pipe:{}", x.name)),
+            );
             return out;
         }
         if let Some(host) = q.strip_prefix("hosted_on:") {
             let mut out = Vec::new();
-            out.extend(m.doors.values().filter(|x| x.host_wall == host).map(|x| format!("Door:{}", x.name)));
-            out.extend(m.windows.values().filter(|x| x.host_wall == host).map(|x| format!("Window:{}", x.name)));
+            out.extend(
+                m.doors
+                    .values()
+                    .filter(|x| x.host_wall == host)
+                    .map(|x| format!("Door:{}", x.name)),
+            );
+            out.extend(
+                m.windows
+                    .values()
+                    .filter(|x| x.host_wall == host)
+                    .map(|x| format!("Window:{}", x.name)),
+            );
             return out;
         }
         if let Some(cat_s) = q.strip_prefix("category:")
@@ -278,7 +326,8 @@ impl Session {
         Vec::new()
     }
 
-    /// Exports the current model to a file inferred by extension (`.ifc`, `.glb`, `.obj`, `.dxf`, `.svg`, `.png`, `.csv`, `.json`).
+    /// Exports the current model to a file inferred by extension
+    /// (`.ifc`, `.glb`, `.obj`, `.dxf`, `.svg`, `.pdf`, `.png`, `.csv`, `.json`).
     pub fn export_to_path(
         &self,
         path: &Path,
@@ -286,6 +335,19 @@ impl Session {
         level_filter: Option<&str>,
         size: u32,
         view: &str,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.export_to_path_with_sheet(path, roots, level_filter, size, view, "arch-d")
+    }
+
+    /// Exports the current model with an explicit architectural PDF sheet size (`ansi-d`, `arch-d`, `a1`, `a3`).
+    pub fn export_to_path_with_sheet(
+        &self,
+        path: &Path,
+        roots: &[PathBuf],
+        level_filter: Option<&str>,
+        size: u32,
+        view: &str,
+        sheet: &str,
     ) -> Result<Vec<u8>, EngineError> {
         let safe_path = validate_sandbox_path(path, roots)?;
         let ext = safe_path
@@ -299,7 +361,10 @@ impl Session {
             "obj" => glb::export_obj(&self.model).into_bytes(),
             "dxf" => dxf::export_dxf(&self.model, level_filter).into_bytes(),
             "svg" => svg::draw_floor_plan_svg(&self.model, level_filter).into_bytes(),
-            "png" => png_render::render_model_png(&self.model, size, png_render::RenderView::parse(view)),
+            "pdf" => pdf::export_sheet_pdf(&self.model, level_filter, pdf::SheetSize::parse(sheet)),
+            "png" => {
+                png_render::render_model_png(&self.model, size, png_render::RenderView::parse(view))
+            }
             "csv" => export_schedule_csv(&self.model, "walls").into_bytes(),
             "json" => serde_json::to_vec_pretty(&*self.model).unwrap_or_default(),
             _ => return Err(EngineError::UnsupportedFormat(ext)),
@@ -315,6 +380,7 @@ impl Session {
 }
 
 /// Validates that `path` resides inside at least one allowed sandbox `roots` entry (if `roots` is non-empty).
+/// Canonicalizes the deepest existing ancestor (and the path itself if it exists) to prevent symlink escapes.
 pub fn validate_sandbox_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, EngineError> {
     if roots.is_empty() {
         return Ok(path.to_path_buf());
@@ -325,13 +391,40 @@ pub fn validate_sandbox_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         normalize_lexical(&cwd.join(path))
     };
+
+    // Resolve symlinks on the deepest existing ancestor, then re-attach non-existent tail components.
+    let resolved = resolve_deepest_existing(&abs)?;
+
     for root in roots {
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical(root));
-        if abs.starts_with(&canon_root) {
-            return Ok(abs);
+        if resolved.starts_with(&canon_root) {
+            return Ok(resolved);
         }
     }
-    Err(EngineError::PathOutsideSandbox(abs.display().to_string()))
+    Err(EngineError::PathOutsideSandbox(
+        resolved.display().to_string(),
+    ))
+}
+
+fn resolve_deepest_existing(abs: &Path) -> Result<PathBuf, EngineError> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.to_path_buf();
+    loop {
+        if cur.exists() || cur.symlink_metadata().is_ok() {
+            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+            for comp in tail.into_iter().rev() {
+                base.push(comp);
+            }
+            return Ok(normalize_lexical(&base));
+        }
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return Ok(abs.to_path_buf());
+        };
+        tail.push(name);
+        if !cur.pop() {
+            return Ok(abs.to_path_buf());
+        }
+    }
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -529,6 +622,27 @@ pub fn lint_model(model: &BimModel) -> (Vec<LintIssue>, Vec<ClashPair>, bool) {
         }
     }
 
+    // Build oriented bounding boxes (OBBs) for segment elements (beams, ducts, pipes)
+    // so diagonal runs are tested accurately with 15-axis 3D SAT instead of inflated AABBs.
+    let mut obb_map: BTreeMap<String, Obb3> = BTreeMap::new();
+    for bm in model.beams.values() {
+        if let Some(obb) = Obb3::from_segment(bm.start, bm.end, bm.width_m, bm.depth_m) {
+            obb_map.insert(bm.name.clone(), obb);
+        }
+    }
+    for dt in model.ducts.values() {
+        if let Some(obb) = Obb3::from_segment(dt.start, dt.end, dt.width_m, dt.height_m) {
+            obb_map.insert(dt.name.clone(), obb);
+        }
+    }
+    for pp in model.pipes.values() {
+        if let Some(obb) = Obb3::from_segment(pp.start, pp.end, pp.diameter_m, pp.diameter_m) {
+            obb_map.insert(pp.name.clone(), obb);
+        }
+    }
+
+    const MEP_CLEARANCE_M: f64 = 0.05; // 50 mm minimum clearance between MEP and structure
+
     for i in 0..boxes.len() {
         for j in (i + 1)..boxes.len() {
             let (ref na, ca, ba) = boxes[i];
@@ -537,8 +651,17 @@ pub fn lint_model(model: &BimModel) -> (Vec<LintIssue>, Vec<ClashPair>, bool) {
                 || (is_mep(ca) && is_structural(cb))
                 || (is_mep(ca) && is_mep(cb));
             if cross_disc {
-                let vol = ba.overlap_volume(bb, 1e-3);
-                if vol > 1e-5 {
+                let obb_a = obb_map
+                    .get(na)
+                    .copied()
+                    .unwrap_or_else(|| Obb3::from_aabb(ba.min, ba.max));
+                let obb_b = obb_map
+                    .get(nb)
+                    .copied()
+                    .unwrap_or_else(|| Obb3::from_aabb(bb.min, bb.max));
+                let (sat_dist, _) = obb_sat_distance(&obb_a, &obb_b);
+                if sat_dist < -1e-4 {
+                    let vol = ba.overlap_volume(bb, 1e-4).max(sat_dist.abs().powi(3));
                     clashes.push(ClashPair {
                         elem_a: na.clone(),
                         cat_a: ca.label().to_string(),
@@ -550,7 +673,23 @@ pub fn lint_model(model: &BimModel) -> (Vec<LintIssue>, Vec<ClashPair>, bool) {
                         code: "HARD_CLASH".to_string(),
                         severity: Severity::Warning,
                         element: format!("{na} x {nb}"),
-                        message: format!("3D clash overlap {vol:.4} m3"),
+                        message: format!(
+                            "3D OBB/SAT hard clash (penetration={:.1}mm, vol~={vol:.4} m3)",
+                            sat_dist.abs() * 1000.0
+                        ),
+                    });
+                } else if (0.0..MEP_CLEARANCE_M).contains(&sat_dist)
+                    && is_structural(ca) != is_structural(cb)
+                {
+                    issues.push(LintIssue {
+                        code: "CLEARANCE_CLASH".to_string(),
+                        severity: Severity::Warning,
+                        element: format!("{na} x {nb}"),
+                        message: format!(
+                            "MEP-to-structure clearance {:.1}mm < {:.0}mm minimum",
+                            sat_dist * 1000.0,
+                            MEP_CLEARANCE_M * 1000.0
+                        ),
                     });
                 }
             }
@@ -563,9 +702,7 @@ pub fn lint_model(model: &BimModel) -> (Vec<LintIssue>, Vec<ClashPair>, bool) {
 const fn is_structural(cat: Category) -> bool {
     matches!(
         cat,
-        Category::StructuralColumns
-            | Category::StructuralFraming
-            | Category::StructuralFoundations
+        Category::StructuralColumns | Category::StructuralFraming | Category::StructuralFoundations
     )
 }
 
@@ -574,4 +711,96 @@ const fn is_mep(cat: Category) -> bool {
         cat,
         Category::Ducts | Category::Pipes | Category::Conduits | Category::CableTrays
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revcraft_bim::{Duct, Level, MepSystem, StructuralBeam};
+    use revcraft_geom::Vec3;
+
+    #[test]
+    fn cow_checkpoint_and_rollback() {
+        let mut s = Session::new();
+        s.model_mut().levels.insert(
+            "L1".into(),
+            Level {
+                id: 1,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        s.bump_revision();
+        s.checkpoint("base");
+        s.model_mut().levels.insert(
+            "L2".into(),
+            Level {
+                id: 2,
+                name: "L2".into(),
+                elevation_m: 3.5,
+            },
+        );
+        assert_eq!(s.model().levels.len(), 2);
+        assert!(s.rollback("base").is_ok());
+        assert_eq!(s.model().levels.len(), 1);
+    }
+
+    #[test]
+    fn validate_sandbox_rejects_traversal() {
+        let root = std::env::temp_dir().join("revcraft_sbx_test");
+        let _ = std::fs::create_dir_all(&root);
+        let ok_path = root.join("sub/model.pdf");
+        assert!(validate_sandbox_path(&ok_path, std::slice::from_ref(&root)).is_ok());
+        let bad_path = root.join("../../etc/passwd");
+        assert!(validate_sandbox_path(&bad_path, std::slice::from_ref(&root)).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_clearance_and_hard_clash() {
+        let mut m = BimModel::default();
+        m.levels.insert(
+            "L1".into(),
+            Level {
+                id: 1,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        m.beams.insert(
+            "B1".into(),
+            StructuralBeam {
+                id: 2,
+                name: "B1".into(),
+                mark: "B1".into(),
+                level: "L1".into(),
+                start: Vec3::new(0.0, 2.0, 3.0),
+                end: Vec3::new(6.0, 2.0, 3.0),
+                width_m: 0.3,
+                depth_m: 0.4,
+                profile: "W18X50".into(),
+                material: "Steel".into(),
+                phase: "New".into(),
+            },
+        );
+        // Duct running 20mm below beam bottom (beam bottom z = 2.8, duct top z = 2.78 -> 20mm gap < 50mm)
+        m.ducts.insert(
+            "D_NEAR".into(),
+            Duct {
+                id: 3,
+                name: "D_NEAR".into(),
+                level: "L1".into(),
+                system: MepSystem::SupplyAir,
+                start: Vec3::new(3.0, 0.0, 2.63),
+                end: Vec3::new(3.0, 4.0, 2.63),
+                width_m: 0.3,
+                height_m: 0.3,
+                airflow_lps: 200.0,
+                phase: "New".into(),
+            },
+        );
+        let (issues, clashes, _) = lint_model(&m);
+        assert!(clashes.is_empty());
+        assert!(issues.iter().any(|i| i.code == "CLEARANCE_CLASH"));
+    }
 }

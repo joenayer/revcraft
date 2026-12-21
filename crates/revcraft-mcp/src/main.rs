@@ -1,7 +1,11 @@
 //! `revcraft-mcp`: Zero-dep stdio JSON-RPC 2.0 MCP Server (< 800 o200k tokens).
 //! Exposes 4 core tools (`eval`, `inspect`, `tx`, `export`) with O(1) CoW
-//! transactions, `--root` filesystem sandboxing, and `catch_unwind` isolation.
+//! transactions, IBC 2024/ADA compliance, CSI MasterFormat QTO, Vector PDF 1.7 plotting,
+//! `--root` filesystem sandboxing, and `catch_unwind` isolation.
 
+use revcraft_bim::analysis::{
+    check_building_code, code_report_to_sarif, compute_qto, qto_to_markdown,
+};
 use revcraft_engine::Session;
 use revcraft_formats::export_schedule_csv;
 use revcraft_lang::{SPEC_CORE, eval_script, topic_doc};
@@ -133,6 +137,7 @@ pub fn tools_schema() -> Value {
                     "code": { "type": "string" },
                     "strict": { "type": "boolean" },
                     "out": { "type": "array", "items": { "type": "string" } },
+                    "sheet": { "type": "string", "enum": ["ansi-d", "arch-d", "a1", "a3"] },
                     "view": { "type": "string", "enum": ["iso", "top", "front", "right"] },
                     "size": { "type": "integer" }
                 }
@@ -140,14 +145,17 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Query BIM docs (topic), elements (select), schedules (schedule), or lint/clashes.",
+            "description": "Query BIM docs (topic), elements (select), schedules, lint/clashes, IBC/ADA code_check, or CSI qto.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "topic": { "type": "string", "enum": ["arch", "struct", "mep", "families", "views", "formats", "invariants"] },
                     "select": { "type": "string" },
                     "schedule": { "type": "string", "enum": ["walls", "doors", "windows", "rooms", "mep", "boq"] },
-                    "lint": { "type": "boolean" }
+                    "lint": { "type": "boolean" },
+                    "code_check": { "type": "string", "enum": ["summary", "sarif"] },
+                    "qto": { "type": "boolean" },
+                    "cci": { "type": "number" }
                 }
             }
         },
@@ -165,13 +173,14 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export model to .ifc, .glb, .obj, .dxf, .svg, .png, .csv, or .json.",
+            "description": "Export model to .ifc, .glb, .obj, .dxf, .svg, .pdf, .png, .csv, or .json.",
             "inputSchema": {
                 "type": "object",
                 "required": ["paths"],
                 "properties": {
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "level": { "type": "string" },
+                    "sheet": { "type": "string", "enum": ["ansi-d", "arch-d", "a1", "a3"] },
                     "view": { "type": "string" },
                     "size": { "type": "integer" }
                 }
@@ -182,32 +191,55 @@ pub fn tools_schema() -> Value {
 
 fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     match name {
         "eval" => {
             let code = args.get("code").and_then(Value::as_str).unwrap_or("");
             let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(true);
             let view = args.get("view").and_then(Value::as_str).unwrap_or("iso");
+            let sheet = args
+                .get("sheet")
+                .and_then(Value::as_str)
+                .unwrap_or("arch-d");
             let size = args.get("size").and_then(Value::as_u64).unwrap_or(512) as u32;
             match eval_script(session, code, strict) {
                 Ok(obs) => {
                     let mut text = obs.text.clone();
+                    let mut export_err = false;
                     if obs.ok
                         && let Some(outs) = args.get("out").and_then(Value::as_array)
                     {
                         for item in outs {
                             if let Some(p) = item.as_str() {
-                                match session.export_to_path(&PathBuf::from(p), roots, None, size, view) {
-                                    Ok(bytes) => text.push_str(&format!("\nexported: {p} ({} bytes)", bytes.len())),
-                                    Err(e) => text.push_str(&format!("\nexport error ({p}): {e}")),
+                                match session.export_to_path_with_sheet(
+                                    &PathBuf::from(p),
+                                    roots,
+                                    None,
+                                    size,
+                                    view,
+                                    sheet,
+                                ) {
+                                    Ok(bytes) => text.push_str(&format!(
+                                        "\nexported: {p} ({} bytes)",
+                                        bytes.len()
+                                    )),
+                                    Err(e) => {
+                                        export_err = true;
+                                        text.push_str(&format!("\nexport error ({p}): {e}"));
+                                    }
                                 }
                             }
                         }
                     }
-                    json!({ "isError": !obs.ok, "content": [{ "type": "text", "text": text }] })
+                    json!({ "isError": !obs.ok || export_err, "content": [{ "type": "text", "text": text }] })
                 }
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": format!("error: {e}") }] }),
+                Err(e) => {
+                    json!({ "isError": true, "content": [{ "type": "text", "text": format!("error: {e}") }] })
+                }
             }
         }
         "inspect" => {
@@ -222,6 +254,35 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
             if let Some(sched) = args.get("schedule").and_then(Value::as_str) {
                 lines.push(export_schedule_csv(session.model(), sched));
             }
+            if let Some(mode) = args.get("code_check").and_then(Value::as_str) {
+                let rep = check_building_code(session.model(), false);
+                if mode == "sarif" {
+                    lines.push(
+                        serde_json::to_string_pretty(&code_report_to_sarif(&rep))
+                            .unwrap_or_default(),
+                    );
+                } else {
+                    let mut s = format!(
+                        "IBC 2024 / ADA 2010: {} passed, {} errors, {} warnings ({} checks)",
+                        rep.passed_count,
+                        rep.failed_errors,
+                        rep.warnings,
+                        rep.findings.len()
+                    );
+                    for f in rep.findings.iter().filter(|f| !f.passed) {
+                        s.push_str(&format!(
+                            "\n- [{:?}] {} ({}) [{}]: {}",
+                            f.severity, f.rule_id, f.element, f.code_ref, f.message
+                        ));
+                    }
+                    lines.push(s);
+                }
+            }
+            if args.get("qto").and_then(Value::as_bool).unwrap_or(false) {
+                let cci = args.get("cci").and_then(Value::as_f64).unwrap_or(1.0);
+                let qto = compute_qto(session.model(), cci);
+                lines.push(qto_to_markdown(&qto));
+            }
             if args.get("lint").and_then(Value::as_bool).unwrap_or(false) || lines.is_empty() {
                 let obs = session.observe(0.0, true);
                 lines.push(obs.text);
@@ -234,31 +295,53 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
             let res = match action {
                 "checkpoint" => {
                     session.checkpoint(tag);
-                    Ok(format!("checkpoint '{tag}' saved at rev=r{}", session.revision))
+                    Ok(format!(
+                        "checkpoint '{tag}' saved at rev=r{}",
+                        session.revision
+                    ))
                 }
-                "rollback" => session.rollback(tag).map(|()| format!("rolled back to '{tag}'")),
-                "undo" => session.undo().map(|()| format!("undid to rev=r{}", session.revision)),
+                "rollback" => session
+                    .rollback(tag)
+                    .map(|()| format!("rolled back to '{tag}'")),
+                "undo" => session
+                    .undo()
+                    .map(|()| format!("undid to rev=r{}", session.revision)),
                 "reset" => {
                     session.reset();
                     Ok("session reset".to_string())
                 }
-                other => Err(revcraft_engine::EngineError::UnsupportedFormat(other.to_string())),
+                other => Err(revcraft_engine::EngineError::UnsupportedFormat(
+                    other.to_string(),
+                )),
             };
             match res {
                 Ok(msg) => json!({ "content": [{ "type": "text", "text": msg }] }),
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": format!("tx error: {e}") }] }),
+                Err(e) => {
+                    json!({ "isError": true, "content": [{ "type": "text", "text": format!("tx error: {e}") }] })
+                }
             }
         }
         "export" => {
             let level = args.get("level").and_then(Value::as_str);
             let view = args.get("view").and_then(Value::as_str).unwrap_or("iso");
+            let sheet = args
+                .get("sheet")
+                .and_then(Value::as_str)
+                .unwrap_or("arch-d");
             let size = args.get("size").and_then(Value::as_u64).unwrap_or(512) as u32;
             let mut summary = Vec::new();
             let mut is_err = false;
             if let Some(paths) = args.get("paths").and_then(Value::as_array) {
                 for p in paths {
                     if let Some(ps) = p.as_str() {
-                        match session.export_to_path(&PathBuf::from(ps), roots, level, size, view) {
+                        match session.export_to_path_with_sheet(
+                            &PathBuf::from(ps),
+                            roots,
+                            level,
+                            size,
+                            view,
+                            sheet,
+                        ) {
                             Ok(bytes) => summary.push(format!("{ps}: {} bytes", bytes.len())),
                             Err(e) => {
                                 is_err = true;
@@ -270,6 +353,39 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
             }
             json!({ "isError": is_err, "content": [{ "type": "text", "text": summary.join("\n") }] })
         }
-        other => json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown tool: {other}") }] }),
+        other => {
+            json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown tool: {other}") }] })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_schema_is_compact_and_eval_flags_sandbox_error() {
+        let schema_str = tools_schema().to_string();
+        assert!(
+            schema_str.len() < 3200,
+            "MCP tool schema too large ({} bytes)",
+            schema_str.len()
+        );
+        let mut s = Session::new();
+        let root = std::env::temp_dir().join("revcraft_mcp_unit_root");
+        let _ = std::fs::create_dir_all(&root);
+        let res = handle_tool_call(
+            &mut s,
+            &json!({
+                "name": "eval",
+                "arguments": {
+                    "code": "level(\"L1\", 0.0)\nwall(\"W1\", (0,0), (4,0), level=\"L1\", h=3.0, t=0.2)",
+                    "out": ["/etc/revcraft_forbidden.pdf"]
+                }
+            }),
+            std::slice::from_ref(&root),
+        );
+        assert_eq!(res.get("isError").and_then(Value::as_bool), Some(true));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

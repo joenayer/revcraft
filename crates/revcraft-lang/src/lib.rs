@@ -29,13 +29,27 @@ Use inspect(topic=\"arch|struct|mep|families|views|formats|invariants\") for ful
 /// Returns progressive-disclosure topic documentation for `inspect(topic=...)`.
 pub fn topic_doc(topic: &str) -> &'static str {
     match topic.trim().to_ascii_lowercase().as_str() {
-        "arch" => "Architecture: level(name, elev), grid(name, (x0,y0), (x1,y1)), wall(name, (x0,y0), (x1,y1), level=, h=, t=, type=, mark=, curtain=false), pipe | door(name, at=, w=, h=, sill=0, swing=\"left\", fire=\"1HR\") | window(name, at=, w=, h=, sill=0.9, u=1.4), floor(name, [(x,y)...], level=, t=), roof(name, [...], level=, t=, slope=), ceiling(name, [...], level=, offset=), stair(name, (x0,y0), (x1,y1), base=, top=, w=, risers=), room(name, number=, level=, dept=, poly=[...], h=).",
-        "struct" => "Structure: column(name, (x,y), base=, top=, w=, d=, h=, circular=false, mat=), beam(name, (x0,y0,z0), (x1,y1,z1), level=, w=, d=, profile=, mat=), foundation(name, (x,y), level=, w=, l=, d=, mat=).",
-        "mep" => "MEP: duct(name, (x0,y0,z0), (x1,y1,z1), level=, w=, h=, sys=\"SupplyAir|ReturnAir|ExhaustAir\", flow=), pipe(name, (x0,y0,z0), (x1,y1,z1), level=, dia=, sys=\"DomesticColdWater|DomesticHotWater|Sanitary|FireProtection\", flow=). Automatic 3D clash detection runs against Structural elements.",
-        "families" => "Parametric Families: family(name, category=\"GenericModels\", Width=1.6, Depth=0.8, formula_Height=\"Width * 0.5\"), place(name, family=, level=, at=(x,y,z), rot=0). Formulas evaluate in topological order with cycle detection.",
-        "views" => "Views & Sheets: view(name, kind=\"FloorPlan|Section|3D\", level=, cut=1.2, scale=100), sheet(number, title=, size=\"ARCH D\", views=[\"L1_Plan\"]).",
-        "formats" => "Formats: .ifc (IFC4X3_ADD2 STEP), .glb (glTF 2.0 PBR + BIM extras), .obj, .dxf (AIA layered R2000), .svg (cut-plane architectural floor plan + titleblock), .png (headless software 3D render), .csv (BOQ/Schedules), .json (model dump), .rvt/.rfa (clean-room OLE2 CFB inspection).",
-        "invariants" => "Strict Invariants (exit code 3): EMPTY_MODEL, MISSING_LEVEL, NEGATIVE_DIMENSION, ORPHAN_HOSTED_ELEMENT, HOST_OUT_OF_BOUNDS, OPENING_OVERLAP, INVALID_LEVEL_SPAN, NON_MANIFOLD_SOLID; Warnings: STAIR_CODE_VIOLATION, DUPLICATE_MARK, HARD_CLASH.",
+        "arch" => {
+            "Architecture: level(name, elev), grid(name, (x0,y0), (x1,y1)), wall(name, (x0,y0), (x1,y1), level=, h=, t=, type=, mark=, curtain=false), pipe | door(name, at=, w=, h=, sill=0, swing=\"left\", fire=\"1HR\") | window(name, at=, w=, h=, sill=0.9, u=1.4), floor(name, [(x,y)...], level=, t=), roof(name, [...], level=, t=, slope=), ceiling(name, [...], level=, offset=), stair(name, (x0,y0), (x1,y1), base=, top=, w=, risers=), room(name, number=, level=, dept=, poly=[...], h=)."
+        }
+        "struct" => {
+            "Structure: column(name, (x,y), base=, top=, w=, d=, h=, circular=false, mat=), beam(name, (x0,y0,z0), (x1,y1,z1), level=, w=, d=, profile=, mat=), foundation(name, (x,y), level=, w=, l=, d=, mat=)."
+        }
+        "mep" => {
+            "MEP: duct(name, (x0,y0,z0), (x1,y1,z1), level=, w=, h=, sys=\"SupplyAir|ReturnAir|ExhaustAir\", flow=), pipe(name, (x0,y0,z0), (x1,y1,z1), level=, dia=, sys=\"DomesticColdWater|DomesticHotWater|Sanitary|FireProtection\", flow=). Automatic 3D clash detection runs against Structural elements."
+        }
+        "families" => {
+            "Parametric Families: family(name, category=\"GenericModels\", Width=1.6, Depth=0.8, formula_Height=\"Width * 0.5\"), place(name, family=, level=, at=(x,y,z), rot=0). Formulas evaluate in topological order with cycle detection."
+        }
+        "views" => {
+            "Views & Sheets: view(name, kind=\"FloorPlan|Section|3D\", level=, cut=1.2, scale=100), sheet(number, title=, size=\"ARCH D\", views=[\"L1_Plan\"])."
+        }
+        "formats" => {
+            "Formats: .ifc (IFC4X3_ADD2 STEP), .glb (glTF 2.0 PBR + BIM extras), .obj, .dxf (AIA layered R2000), .svg (cut-plane architectural floor plan + titleblock), .png (headless software 3D render), .csv (BOQ/Schedules), .json (model dump), .rvt/.rfa (clean-room OLE2 CFB inspection)."
+        }
+        "invariants" => {
+            "Strict Invariants (exit code 3): EMPTY_MODEL, MISSING_LEVEL, NEGATIVE_DIMENSION, ORPHAN_HOSTED_ELEMENT, HOST_OUT_OF_BOUNDS, OPENING_OVERLAP, INVALID_LEVEL_SPAN, NON_MANIFOLD_SOLID; Warnings: STAIR_CODE_VIOLATION, DUPLICATE_MARK, HARD_CLASH."
+        }
         _ => SPEC_CORE,
     }
 }
@@ -618,14 +632,10 @@ fn eval_call(
             let level = get_str(&pos, &kw, 2, "level", "L1");
             let position = get_pt3(&pos, &kw, 3, "at", Vec3::ZERO);
             let rot = get_num(&pos, &kw, 4, "rot", 0.0);
-            let (cat, mut params, formulas) = session
-                .model()
-                .families
-                .get(&fam_name)
-                .map_or_else(
-                    || (Category::GenericModels, BTreeMap::new(), BTreeMap::new()),
-                    |f| (f.category, f.default_params.clone(), f.formulas.clone()),
-                );
+            let (cat, mut params, formulas) = session.model().families.get(&fam_name).map_or_else(
+                || (Category::GenericModels, BTreeMap::new(), BTreeMap::new()),
+                |f| (f.category, f.default_params.clone(), f.formulas.clone()),
+            );
             for (k, v) in &kw {
                 if let ArgVal::Num(n) = v
                     && !matches!(k.as_str(), "rot" | "at" | "level" | "family" | "name")
@@ -876,8 +886,8 @@ fn parse_val(
         }
         return Ok(ArgVal::StrList(strs));
     }
-    let n = eval_formula(t, scalars)
-        .map_err(|e| LangError::Formula(format!("line {line_no}: {e}")))?;
+    let n =
+        eval_formula(t, scalars).map_err(|e| LangError::Formula(format!("line {line_no}: {e}")))?;
     Ok(ArgVal::Num(n))
 }
 

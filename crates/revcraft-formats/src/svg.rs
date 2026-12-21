@@ -163,9 +163,9 @@ pub fn draw_floor_plan_svg(model: &BimModel, level_filter: Option<&str>) -> Stri
             if let Some(dir) = w.end.minus(w.start).normalize() {
                 let p0 = w.start.plus(dir.scale(d.offset_along_wall_m));
                 let p1 = w.start.plus(dir.scale(d.offset_along_wall_m + d.width_m));
-                let swing_n = dir
-                    .perp_left()
-                    .scale(if d.swing_left { d.width_m } else { -d.width_m });
+                let swing_n =
+                    dir.perp_left()
+                        .scale(if d.swing_left { d.width_m } else { -d.width_m });
                 let tip = p0.plus(swing_n);
                 let _ = writeln!(
                     out,
@@ -207,7 +207,9 @@ pub fn draw_floor_plan_svg(model: &BimModel, level_filter: Option<&str>) -> Stri
             }
             if let Some(dir) = w.end.minus(w.start).normalize() {
                 let p0 = w.start.plus(dir.scale(win.offset_along_wall_m));
-                let p1 = w.start.plus(dir.scale(win.offset_along_wall_m + win.width_m));
+                let p1 = w
+                    .start
+                    .plus(dir.scale(win.offset_along_wall_m + win.width_m));
                 let _ = writeln!(
                     out,
                     "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#EBF8FF\" stroke-width=\"{:.1}\"/>",

@@ -48,7 +48,10 @@ fn full_multidiscipline_bim_pipeline() {
 
     // Verify headless PNG 3D software render magic
     let png_bytes = png_render::render_model_png(session.model(), 256, png_render::RenderView::Iso);
-    assert_eq!(&png_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert_eq!(
+        &png_bytes[0..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
     assert!(png_bytes.len() > 1000);
 }
 
@@ -63,7 +66,10 @@ duct("D_CLASH", (2, -1, 2.75), (2, 1, 2.75), level="L1", w=0.4, h=0.3)
 "#;
     let obs = eval_script(&mut session, base, true).unwrap();
     assert!(obs.ok); // clash is Warning
-    assert_eq!(obs.clashes, 1, "expected 1 hard clash between B1 and D_CLASH");
+    assert_eq!(
+        obs.clashes, 1,
+        "expected 1 hard clash between B1 and D_CLASH"
+    );
 
     // Checkpoint & strict failure auto-rollback (door extending beyond wall)
     session.checkpoint("clean");

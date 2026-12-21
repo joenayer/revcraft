@@ -1,0 +1,17 @@
+name: Bug Report
+description: Report a reproducible bug in RevCraft CLI, MCP, WASM, or formats
+labels: ["bug"]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / Input Script
+      placeholder: Paste minimal .rcp script, CLI command, or MCP JSON-RPC payload
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true

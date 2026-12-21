@@ -1,0 +1,13 @@
+{
+  "name": "@revcraft/wasm",
+  "version": "0.2.0",
+  "description": "Pure-Rust WebAssembly BIM engine (IFC4X3, Vector PDF 1.7, GLB, SVG, IBC/ADA SARIF, CSI QTO)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "files": [
+    "pkg/"
+  ],
+  "main": "pkg/revcraft_wasm.js",
+  "types": "pkg/revcraft_wasm.d.ts",
+  "sideEffects": false
+}
