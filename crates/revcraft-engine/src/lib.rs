@@ -5,7 +5,7 @@ pub mod crdt;
 pub mod diff;
 
 use revcraft_bim::{BimModel, Category};
-use revcraft_formats::{dxf, export_schedule_csv, glb, ifc, pdf, png_render, saf, svg};
+use revcraft_formats::{dxf, export_schedule_csv, glb, ifc, pdf, png_render, saf, saf_xlsx, svg};
 use revcraft_geom::{Obb3, ViewPreset, obb_sat_distance};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -393,6 +393,10 @@ impl Session {
             "saf" => {
                 let model = saf::extract_saf_model(&self.model, 0.010, "fixed");
                 serde_json::to_vec_pretty(&model).unwrap_or_default()
+            }
+            "xlsx" => {
+                let model = saf::extract_saf_model(&self.model, 0.010, "fixed");
+                saf_xlsx::export_saf_xlsx(&model)
             }
             "csv" => export_schedule_csv(&self.model, "walls").into_bytes(),
             "json" => serde_json::to_vec_pretty(&*self.model).unwrap_or_default(),

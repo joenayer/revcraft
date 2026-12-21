@@ -283,8 +283,53 @@ test = "revcraft_formats::saf::tests::saf_extracts_deterministic_1_bay_structura
 [[feature]]
 id = "BEYOND-005"
 area = "110% Beyond Revit"
-name = "Git-Native CRDT BIM Worksharing (HLC, LWW-Element-Map, Soft-Lock Worksets, refs/revcraft/worksets/*)"
+name = "Git-Native CRDT BIM Worksharing (HLC, LWW-Element-Map, Soft-Lock Worksets, Causal Stability GC)"
 tier = "P1"
 status = "shipped"
-command = "workset claim|relinquish|status|sync"
-test = "revcraft_engine::crdt::tests::crdt_merge_is_commutative_associative_and_idempotent"
+command = "workset claim|relinquish|status|sync|compact"
+test = "revcraft_engine::crdt::tests::causal_stability_barrier_gc_and_delta_extraction"
+
+[[feature]]
+id = "ARCH-009"
+area = "Architecture"
+name = "Sloped Glazing & Curtain Wall Systems (Mullion/Transom Intersections + IFC4X3 Aggregation)"
+tier = "P1"
+status = "shipped"
+command = "sloped_glazing|curtain_system"
+test = "revcraft_geom::curtain_stair::tests::sloped_glazing_curtain_system_is_watertight_with_trimmed_transoms"
+
+[[feature]]
+id = "ARCH-010"
+area = "Architecture"
+name = "Multi-Story U-Shape & L-Shape Stairs with Intermediate Landings & IBC 2024 Railings"
+tier = "P1"
+status = "shipped"
+command = "stair(..., topology=\"u_return|l_winder\", stories=2, railings=true)"
+test = "revcraft_geom::curtain_stair::tests::multi_story_u_shape_stair_meets_ibc_2024_limits_and_is_watertight"
+
+[[feature]]
+id = "STRUCT-004"
+area = "Structure"
+name = "Eurocode 2 (EN 1992-1-1) & ACI 318-19 ULS/SLS Structural Code Design Engine"
+tier = "P1"
+status = "shipped"
+command = "design --code ec2|aci318|both"
+test = "revcraft_bim::structural_code::tests::ec2_and_aci318_worked_300x500_beam_matches_verified_reference"
+
+[[feature]]
+id = "FMT-005"
+area = "Formats"
+name = "Native Pure-Rust OOXML Binary .xlsx SAF v2.1.0 Structural Workbook Writer"
+tier = "P1"
+status = "shipped"
+command = "saf --xlsx model.xlsx"
+test = "revcraft_formats::saf_xlsx::tests::saf_xlsx_emits_valid_ooxml_zip_with_8_sheets_and_deflated_xml"
+
+[[feature]]
+id = "BEYOND-006"
+area = "110% Beyond Revit"
+name = "Zero-Dependency Browser @revcraft/wasm WebGL2 Viewer (dFdx/dFdy B-Rep Lighting, Live EC2/ACI & SAF .xlsx)"
+tier = "P1"
+status = "shipped"
+command = "web/viewer/index.html"
+test = "xtask::check_wasm_non_stub"

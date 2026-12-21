@@ -5,10 +5,12 @@
 pub mod analysis;
 pub mod bbs;
 pub mod formula;
+pub mod structural_code;
 
 use revcraft_geom::{
-    Aabb3, ColorRgb, LengthUnit, PolyMesh, Vec2, Vec3, WallCurve, WallOpeningCutout,
-    polygon_area_2d, polygon_perimeter_2d,
+    Aabb3, ColorRgb, CurtainSystemSpec, GridLayout, LengthUnit, MultiStairSpec, PolyMesh,
+    StairTopology, Vec2, Vec3, WallCurve, WallOpeningCutout, build_curtain_system,
+    build_multi_story_stair, polygon_area_2d, polygon_perimeter_2d,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -336,6 +338,34 @@ pub struct Stair {
     pub width_m: f64,
     pub risers: usize,
     pub phase: String,
+    #[serde(default)]
+    pub topology: StairTopology,
+    #[serde(default = "default_one")]
+    pub stories: usize,
+    #[serde(default)]
+    pub include_railings: bool,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+/// Parametric Curtain Wall / Sloped Glazing System (`IfcCurtainWall` / `IfcRoof(SLOPEDGLAZING)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurtainSystem {
+    pub id: ElementId,
+    pub name: String,
+    pub level: String,
+    pub start: Vec2,
+    pub end: Vec2,
+    pub height_m: f64,
+    /// Tilt from vertical in degrees (`0.0` = vertical curtain wall, `1..=85` = sloped glazing).
+    pub slope_deg: f64,
+    pub u_spacing_m: f64,
+    pub v_spacing_m: f64,
+    pub mullion_width_m: f64,
+    pub mullion_depth_m: f64,
+    pub phase: String,
 }
 
 /// Room (`Autodesk.Revit.DB.Architecture.Room`).
@@ -512,6 +542,8 @@ pub struct BimModel {
     pub floors: BTreeMap<String, Floor>,
     pub roofs: BTreeMap<String, Roof>,
     pub ceilings: BTreeMap<String, Ceiling>,
+    #[serde(default)]
+    pub curtain_systems: BTreeMap<String, CurtainSystem>,
     pub stairs: BTreeMap<String, Stair>,
     pub rooms: BTreeMap<String, Room>,
     pub columns: BTreeMap<String, StructuralColumn>,
@@ -634,6 +666,7 @@ impl BimModel {
             floors: BTreeMap::new(),
             roofs: BTreeMap::new(),
             ceilings: BTreeMap::new(),
+            curtain_systems: BTreeMap::new(),
             stairs: BTreeMap::new(),
             rooms: BTreeMap::new(),
             columns: BTreeMap::new(),
@@ -666,6 +699,7 @@ impl BimModel {
             + self.floors.len()
             + self.roofs.len()
             + self.ceilings.len()
+            + self.curtain_systems.len()
             + self.stairs.len()
             + self.rooms.len()
             + self.columns.len()
@@ -801,13 +835,102 @@ impl BimModel {
             out.push((cl.name.clone(), Category::Ceilings, cl.id, mesh));
         }
 
-        // Stairs
+        // Curtain Walls & Sloped Glazing Systems
+        for cw in self.curtain_systems.values() {
+            let z0 = self.level_elevation(&cw.level).unwrap_or(0.0);
+            let spec = CurtainSystemSpec {
+                origin: Vec3::new(cw.start.x, cw.start.y, z0),
+                end_xy: cw.end,
+                height_or_slant_m: cw.height_m,
+                slope_deg: cw.slope_deg,
+                u_layout: GridLayout::MaximumSpacing(cw.u_spacing_m),
+                v_layout: GridLayout::MaximumSpacing(cw.v_spacing_m),
+                mullion_width_m: cw.mullion_width_m,
+                mullion_depth_m: cw.mullion_depth_m,
+                ..CurtainSystemSpec::default()
+            };
+            let geom = build_curtain_system(&spec);
+            let frame_col = ColorRgb::new(0.28, 0.30, 0.34);
+            let glass_col = ColorRgb::rgba(0.60, 0.80, 0.92, 0.45);
+            for (i, m) in geom.mullions.into_iter().enumerate() {
+                out.push((
+                    format!("{}_mullion_{i}", cw.name),
+                    Category::CurtainWalls,
+                    cw.id,
+                    m.with_color(frame_col),
+                ));
+            }
+            for (i, t) in geom.transoms.into_iter().enumerate() {
+                out.push((
+                    format!("{}_transom_{i}", cw.name),
+                    Category::CurtainWalls,
+                    cw.id,
+                    t.with_color(frame_col),
+                ));
+            }
+            for (i, p) in geom.panels.into_iter().enumerate() {
+                out.push((
+                    format!("{}_panel_{i}", cw.name),
+                    Category::CurtainWalls,
+                    cw.id,
+                    p.with_color(glass_col),
+                ));
+            }
+        }
+
+        // Stairs (single-flight legacy OR multi-story / multi-flight + IBC 2024 railings)
         for st in self.stairs.values() {
             let z0 = self.level_elevation(&st.base_level).unwrap_or(0.0);
             let z1 = self.level_elevation(&st.top_level).unwrap_or(z0 + 3.0);
-            let mesh = PolyMesh::stair_flight_mesh(st.start, st.end, st.width_m, z0, z1, st.risers)
-                .with_color(Category::Stairs.default_color());
-            out.push((st.name.clone(), Category::Stairs, st.id, mesh));
+            if st.topology == StairTopology::Straight && st.stories <= 1 && !st.include_railings {
+                let mesh =
+                    PolyMesh::stair_flight_mesh(st.start, st.end, st.width_m, z0, z1, st.risers)
+                        .with_color(Category::Stairs.default_color());
+                out.push((st.name.clone(), Category::Stairs, st.id, mesh));
+            } else {
+                let story_h = (z1 - z0).abs().max(0.5);
+                let stories = st.stories.max(1);
+                let spec = MultiStairSpec {
+                    origin: Vec3::new(st.start.x, st.start.y, z0),
+                    dir_xy: st.end.minus(st.start),
+                    width_m: st.width_m,
+                    story_heights_m: vec![story_h; stories],
+                    topology: st.topology,
+                    max_riser_m: 0.178,
+                    tread_depth_m: 0.280,
+                    waist_thickness_m: 0.18,
+                    landing_thickness_m: 0.20,
+                    stairwell_gap_m: 0.20,
+                    include_railings: st.include_railings,
+                };
+                let geom = build_multi_story_stair(&spec);
+                let stair_col = Category::Stairs.default_color();
+                let rail_col = Category::Railings.default_color();
+                for (i, f) in geom.flights.into_iter().enumerate() {
+                    out.push((
+                        format!("{}_flight_{i}", st.name),
+                        Category::Stairs,
+                        st.id,
+                        f.with_color(stair_col),
+                    ));
+                }
+                for (i, l) in geom.landings.into_iter().enumerate() {
+                    out.push((
+                        format!("{}_landing_{i}", st.name),
+                        Category::Stairs,
+                        st.id,
+                        l.with_color(stair_col),
+                    ));
+                }
+                for (i, r) in geom.railings.into_iter().enumerate() {
+                    out.push((
+                        format!("{}_railing_{i}", st.name),
+                        Category::Railings,
+                        st.id,
+                        r.with_color(rail_col),
+                    ));
+                }
+            }
         }
 
         // Structural Columns

@@ -354,6 +354,179 @@ pub fn export_ifc4(model: &BimModel) -> String {
         }
     }
 
+    // Curtain Walls & Sloped Glazing (IFC4X3: IfcCurtainWall / IfcRoof(USERDEFINED/SLOPEDGLAZING)
+    // aggregating IfcMember mullions/transoms + IfcPlate CURTAIN_PANEL via IfcRelAggregates)
+    for cw in model.curtain_systems.values() {
+        let parent_id = next_id();
+        if cw.slope_deg.abs() > 0.5 {
+            let _ = writeln!(
+                out,
+                "#{parent_id}=IFCROOF('{}',#{owner},'{}','slope={:.1}deg','SLOPEDGLAZING',$,$,$,.USERDEFINED.);",
+                ifc_guid(&format!("curtain:{}", cw.name)),
+                step_str(&cw.name),
+                cw.slope_deg
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "#{parent_id}=IFCCURTAINWALL('{}',#{owner},'{}','u={:.2};v={:.2}',$,$,$,$,.NOTDEFINED.);",
+                ifc_guid(&format!("curtain:{}", cw.name)),
+                step_str(&cw.name),
+                cw.u_spacing_m,
+                cw.v_spacing_m
+            );
+        }
+        let len_u = cw.end.minus(cw.start).length().max(0.1);
+        let n_u = (len_u / cw.u_spacing_m.max(0.1)).ceil().max(1.0) as usize;
+        let n_v = (cw.height_m / cw.v_spacing_m.max(0.1)).ceil().max(1.0) as usize;
+        let mut children = Vec::new();
+        for i in 0..=n_u {
+            let mid = next_id();
+            let ptype = if cw.slope_deg.abs() > 0.5 {
+                "RAFTER"
+            } else {
+                "MULLION"
+            };
+            let _ = writeln!(
+                out,
+                "#{mid}=IFCMEMBER('{}',#{owner},'{}_M{i}',$,$,$,$,$,.{ptype}.);",
+                ifc_guid(&format!("cw:{}:m{i}", cw.name)),
+                step_str(&cw.name)
+            );
+            children.push(format!("#{mid}"));
+        }
+        for j in 0..=n_v {
+            let tid = next_id();
+            let _ = writeln!(
+                out,
+                "#{tid}=IFCMEMBER('{}',#{owner},'{}_T{j}',$,'TRANSOM',$,$,$,.USERDEFINED.);",
+                ifc_guid(&format!("cw:{}:t{j}", cw.name)),
+                step_str(&cw.name)
+            );
+            children.push(format!("#{tid}"));
+        }
+        for p in 0..(n_u * n_v) {
+            let pid = next_id();
+            let _ = writeln!(
+                out,
+                "#{pid}=IFCPLATE('{}',#{owner},'{}_P{p}',$,$,$,$,$,.CURTAIN_PANEL.);",
+                ifc_guid(&format!("cw:{}:p{p}", cw.name)),
+                step_str(&cw.name)
+            );
+            children.push(format!("#{pid}"));
+        }
+        let agg = next_id();
+        let _ = writeln!(
+            out,
+            "#{agg}=IFCRELAGGREGATES('{}',#{owner},'CurtainComponents',$,#{parent_id},({}));",
+            ifc_guid(&format!("cw_agg:{}", cw.name)),
+            children.join(",")
+        );
+        storey_elements
+            .entry(cw.level.clone())
+            .or_default()
+            .push(format!("#{parent_id}"));
+    }
+
+    // Multi-Story Stairs (IfcStair aggregating IfcStairFlight + IfcSlab(LANDING) + IfcRailing)
+    for st in model.stairs.values() {
+        let stair_id = next_id();
+        let stype = match st.topology {
+            revcraft_geom::StairTopology::Straight => "STRAIGHT_RUN_STAIR",
+            revcraft_geom::StairTopology::LShape => "QUARTER_TURN_STAIR",
+            revcraft_geom::StairTopology::UShape => "HALF_TURN_STAIR",
+        };
+        let _ = writeln!(
+            out,
+            "#{stair_id}=IFCSTAIR('{}',#{owner},'{}','stories={}',$,$,$,$,.{stype}.);",
+            ifc_guid(&format!("stair:{}", st.name)),
+            step_str(&st.name),
+            st.stories.max(1)
+        );
+        let mut parts = Vec::new();
+        let z0 = model
+            .levels
+            .get(&st.base_level)
+            .map_or(0.0, |l| l.elevation_m);
+        let z1 = model
+            .levels
+            .get(&st.top_level)
+            .map_or(z0 + 3.0, |l| l.elevation_m);
+        let story_h = (z1 - z0).abs().max(0.5);
+        let risers_per_story = st.risers.max(2);
+        let riser_h = story_h / risers_per_story as f64;
+        let run_len = st.end.minus(st.start).length().max(1.0);
+        let tread_d =
+            (run_len / risers_per_story.saturating_sub(1).max(1) as f64).clamp(0.24, 0.35);
+        let stories = st.stories.max(1);
+        let flights_per_story = if st.topology == revcraft_geom::StairTopology::Straight {
+            1
+        } else {
+            2
+        };
+        let mut flight_idx = 0usize;
+        for s_idx in 0..stories {
+            for f_sub in 0..flights_per_story {
+                flight_idx += 1;
+                let n_r = if flights_per_story == 2 {
+                    if f_sub == 0 {
+                        risers_per_story / 2
+                    } else {
+                        risers_per_story - risers_per_story / 2
+                    }
+                } else {
+                    risers_per_story
+                };
+                let fid = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{fid}=IFCSTAIRFLIGHT('{}',#{owner},'{}_S{}_F{}',$,$,$,$,$,{},{},{:.4},{:.4},.STRAIGHT.);",
+                    ifc_guid(&format!("stair:{}:f{flight_idx}", st.name)),
+                    step_str(&st.name),
+                    s_idx + 1,
+                    f_sub + 1,
+                    n_r,
+                    n_r.saturating_sub(1),
+                    riser_h,
+                    tread_d
+                );
+                parts.push(format!("#{fid}"));
+            }
+            if st.topology != revcraft_geom::StairTopology::Straight {
+                let lid = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{lid}=IFCSLAB('{}',#{owner},'{}_S{}_Landing',$,$,$,$,$,.LANDING.);",
+                    ifc_guid(&format!("stair:{}:land{}", st.name, s_idx + 1)),
+                    step_str(&st.name),
+                    s_idx + 1
+                );
+                parts.push(format!("#{lid}"));
+            }
+        }
+        if st.include_railings {
+            let rid = next_id();
+            let _ = writeln!(
+                out,
+                "#{rid}=IFCRAILING('{}',#{owner},'{}_Guard',$,$,$,$,$,.GUARDRAIL.);",
+                ifc_guid(&format!("stair:{}:rail", st.name)),
+                step_str(&st.name)
+            );
+            parts.push(format!("#{rid}"));
+        }
+        let agg = next_id();
+        let _ = writeln!(
+            out,
+            "#{agg}=IFCRELAGGREGATES('{}',#{owner},'StairParts',$,#{stair_id},({}));",
+            ifc_guid(&format!("stair_agg:{}", st.name)),
+            parts.join(",")
+        );
+        storey_elements
+            .entry(st.base_level.clone())
+            .or_default()
+            .push(format!("#{stair_id}"));
+    }
+
     // Floors, Columns, Beams, Ducts, Pipes, Rooms
     for fl in model.floors.values() {
         let sid = next_id();

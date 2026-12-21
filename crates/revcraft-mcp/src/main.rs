@@ -7,6 +7,9 @@ use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_markdown,
 };
 use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
+use revcraft_bim::structural_code::{
+    DesignCode, check_model_structural_codes, structural_report_to_markdown,
+};
 use revcraft_engine::Session;
 use revcraft_formats::pdf::ViewPreset;
 use revcraft_formats::{export_schedule_csv, saf};
@@ -159,7 +162,8 @@ pub fn tools_schema() -> Value {
                     "qto": { "type": "boolean" },
                     "cci": { "type": "number" },
                     "bbs": { "type": "string", "enum": ["md", "csv", "json"] },
-                    "saf": { "type": "string", "enum": ["md", "json"] }
+                    "saf": { "type": "string", "enum": ["md", "json"] },
+                    "design": { "type": "string", "enum": ["ec2", "aci318", "both", "json"] }
                 }
             }
         },
@@ -177,7 +181,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export model to .ifc, .glb, .obj, .dxf, .svg, .pdf, .png, .csv, or .json.",
+            "description": "Export model to .ifc, .glb, .obj, .dxf, .svg, .pdf, .png, .saf, .xlsx, .csv, or .json.",
             "inputSchema": {
                 "type": "object",
                 "required": ["paths"],
@@ -304,6 +308,20 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
                     serde_json::to_string_pretty(&saf_m).unwrap_or_default()
                 } else {
                     saf::saf_to_markdown(&saf_m)
+                };
+                lines.push(txt);
+            }
+            if let Some(design_mode) = args.get("design").and_then(Value::as_str) {
+                let code = if design_mode == "json" {
+                    DesignCode::Both
+                } else {
+                    DesignCode::parse(design_mode)
+                };
+                let rep = check_model_structural_codes(session.model(), code);
+                let txt = if design_mode == "json" {
+                    serde_json::to_string_pretty(&rep).unwrap_or_default()
+                } else {
+                    structural_report_to_markdown(&rep)
                 };
                 lines.push(txt);
             }

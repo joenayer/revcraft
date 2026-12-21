@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RevCraft — Browser WASM BIM Viewer</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+      font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      grid-template-rows: 44px 1fr 28px;
+      height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; gap: 10px;
+      padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
+    header .badge {
+      font-size: 11px; padding: 2px 7px; border-radius: 999px;
+      background: #1f2937; color: #93c5fd; border: 1px solid #374151;
+    }
+    .spacer { flex: 1; }
+    button {
+      background: #21262d; color: var(--fg); border: 1px solid var(--border);
+      padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    }
+    button:hover { background: #30363d; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.primary:hover { background: #2563eb; }
+    aside {
+      display: flex; flex-direction: column;
+      background: var(--panel); border-right: 1px solid var(--border);
+      min-height: 0;
+    }
+    .pane-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 12px; border-bottom: 1px solid var(--border);
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+    }
+    textarea#script {
+      flex: 1; width: 100%; resize: none; border: 0; outline: 0;
+      padding: 12px; background: #0d1117; color: #d2e3fc;
+      font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      tab-size: 2;
+    }
+    pre#readout {
+      margin: 0; height: 180px; overflow: auto;
+      padding: 10px 12px; background: #0b0f14; border-top: 1px solid var(--border);
+      font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: #a7f3d0; white-space: pre-wrap;
+    }
+    main { position: relative; min-width: 0; min-height: 0; }
+    canvas#viewport { display: block; width: 100%; height: 100%; cursor: grab; }
+    canvas#viewport:active { cursor: grabbing; }
+    .hud {
+      position: absolute; top: 10px; right: 12px; display: flex; gap: 6px;
+    }
+    footer {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; gap: 16px;
+      padding: 0 12px; background: var(--panel); border-top: 1px solid var(--border);
+      font-size: 11.5px; color: var(--muted);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ok); }
+    .dot.err { background: var(--err); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>RevCraft</h1>
+      <span class="badge">@revcraft/wasm v0.4.0</span>
+      <span class="spacer"></span>
+      <button id="btn-eval" class="primary">Evaluate (Ctrl+Enter)</button>
+      <button id="btn-design">EC2 / ACI 318</button>
+      <button id="btn-ifc">Export .ifc</button>
+      <button id="btn-xlsx">Export SAF .xlsx</button>
+      <button id="btn-glb">Export .glb</button>
+      <button id="btn-pdf">Export .pdf</button>
+    </header>
+
+    <aside>
+      <div class="pane-head">
+        <span>RevCraft-Pipe BIM Script</span>
+        <span>Meters · Z-Up</span>
+      </div>
+      <textarea id="script" spellcheck="false">project("RevCraft Wave 4 Atrium", number="RC-040", unit="m")
+level("L1", 0.0)
+level("L2", 3.6)
+level("L3", 7.2)
+
+wall("W_South", (0,0), (12,0), level="L1", h=3.6, t=0.3) | door("D1", at=2.5, w=1.0, h=2.1) | window("Win1", at=6.5, w=2.4, h=1.5, sill=0.9)
+wall("W_West", (0,0), (0,8), level="L1", h=3.6, t=0.3)
+wall("W_North", (0,8), (12,8), level="L1", h=3.6, t=0.3)
+arc_wall("W_EastArc", (12,0), (12,8), level="L1", h=3.6, t=0.25, bulge=0.35)
+
+sloped_glazing("SG_Atrium", (1,0.5), (11,0.5), level="L2", h=3.6, slope=18, u_spacing=1.6, v_spacing=1.2)
+floor("F_L1", [(0,0),(12,0),(12,8),(0,8)], level="L1", t=0.25)
+floor("F_L2", [(0,0),(12,0),(12,8),(0,8)], level="L2", t=0.25)
+stair("ST_Core", (2,2), (6.2,2), base="L1", top="L2", w=1.2, risers=18, topology="u_return", stories=2, railings=true)
+
+column("C1", (0.5,0.5), base="L1", top="L3", w=0.4, d=0.4)
+column("C2", (11.5,0.5), base="L1", top="L3", w=0.4, d=0.4)
+beam("B1", (0.5,0.5,3.6), (11.5,0.5,3.6), level="L2", w=0.3, d=0.5)
+</textarea>
+      <pre id="readout">Loading @revcraft/wasm...</pre>
+    </aside>
+
+    <main>
+      <canvas id="viewport"></canvas>
+      <div class="hud">
+        <button data-cam="iso">Iso</button>
+        <button data-cam="top">Top</button>
+        <button data-cam="front">Front</button>
+        <button data-cam="right">Right</button>
+      </div>
+    </main>
+
+    <footer>
+      <span><span id="status-dot" class="dot"></span> <span id="status-text">Initializing</span></span>
+      <span id="metrics"></span>
+      <span class="spacer"></span>
+      <span>Drag: Orbit · Shift+Drag: Pan · Wheel: Zoom</span>
+    </footer>
+  </div>
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>

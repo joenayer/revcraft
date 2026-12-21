@@ -37,6 +37,37 @@ pub struct PartitionElementRecord {
     pub bbox_ft: Option<[f64; 6]>,
 }
 
+/// Structured clean-room fields parsed from Revit's UTF-16LE `BasicFileInfo` stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasicFileInfoDetails {
+    pub format_year: Option<u32>,
+    pub revit_build: Option<String>,
+    pub worksharing: Option<String>,
+    pub username: Option<String>,
+    pub central_model_path: Option<String>,
+    pub last_save_path: Option<String>,
+    pub locale: Option<String>,
+    pub unique_document_guid: Option<String>,
+}
+
+impl BasicFileInfoDetails {
+    /// Returns true when the file was saved in a newer Revit release than `target_year`.
+    pub fn is_saved_in_later_version(&self, target_year: u32) -> bool {
+        self.format_year.is_some_and(|y| y > target_year)
+    }
+}
+
+/// Clean-room `.rfa` family metadata & bounding-box summary from `PartAtom` + `Partitions/*`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FamilyGeometrySummary {
+    pub is_family_file: bool,
+    pub family_title: Option<String>,
+    pub category: Option<String>,
+    pub parameter_names: Vec<String>,
+    pub partition_bbox_count: usize,
+    pub union_bbox_ft: Option<[f64; 6]>,
+}
+
 /// Summary of an inspected `.rvt` / `.rfa` Compound File Binary archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RvtInspection {
@@ -45,12 +76,14 @@ pub struct RvtInspection {
     pub stream_count: usize,
     pub streams: Vec<RvtStreamEntry>,
     pub basic_file_info: BTreeMap<String, String>,
+    pub basic_file_info_details: BasicFileInfoDetails,
     pub has_preview_png: bool,
     pub preview_png_bytes: usize,
     pub elem_table_count: Option<usize>,
     pub elem_table_sample_ids: Vec<i64>,
     pub has_part_atom: bool,
     pub part_atom_types: Vec<String>,
+    pub family_summary: FamilyGeometrySummary,
     pub has_transmission_data: bool,
     pub partition_streams: usize,
     pub partition_gzip_members: usize,
@@ -98,9 +131,11 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         if fat_sec == NOSTREAM || fat_sec == ENDOFCHAIN || fat_sec >= 0xFFFF_FFFC {
             continue;
         }
-        let off = sector_offset(fat_sec, sector_size);
-        if off + sector_size <= data.len() {
-            for &chunk in data[off..off + sector_size].as_chunks::<4>().0 {
+        if let Some(off) = checked_sector_offset(fat_sec, sector_size)
+            && let Some(end) = off.checked_add(sector_size)
+            && end <= data.len()
+        {
+            for &chunk in data[off..end].as_chunks::<4>().0 {
                 fat.push(u32::from_le_bytes(chunk));
             }
         }
@@ -187,6 +222,7 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
     let mut elem_table_sample_ids = Vec::new();
     let mut has_part_atom = false;
     let mut part_atom_types = Vec::new();
+    let mut part_atom_raw: Option<Vec<u8>> = None;
     let mut has_transmission_data = false;
     let mut partition_streams = 0usize;
     let mut partition_gzip_members = 0usize;
@@ -215,7 +251,7 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         if let Ok(bytes) = payload {
             if path.eq_ignore_ascii_case("BasicFileInfo") {
                 basic_file_info = parse_basic_file_info(&bytes);
-            } else if path.eq_ignore_ascii_case("RevitPreview4.0") {
+            } else if path.to_ascii_lowercase().starts_with("revitpreview") {
                 if let Some(png) = extract_embedded_png(&bytes) {
                     has_preview_png = true;
                     preview_png_bytes = png.len();
@@ -223,6 +259,7 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
             } else if path.eq_ignore_ascii_case("PartAtom") {
                 has_part_atom = true;
                 part_atom_types = parse_part_atom_types(&bytes);
+                part_atom_raw = Some(bytes);
             } else if path.eq_ignore_ascii_case("TransmissionData") {
                 has_transmission_data = true;
             } else if path.eq_ignore_ascii_case("Global/ElemTable") {
@@ -244,23 +281,132 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         }
     }
 
+    let basic_file_info_details = extract_basic_file_info_details(&basic_file_info);
+    let family_summary = build_family_geometry_summary(
+        has_part_atom,
+        part_atom_raw.as_deref(),
+        &partition_elements_sample,
+    );
+
     Ok(RvtInspection {
         major_version,
         sector_size,
         stream_count: streams.len(),
         streams,
         basic_file_info,
+        basic_file_info_details,
         has_preview_png,
         preview_png_bytes,
         elem_table_count,
         elem_table_sample_ids,
         has_part_atom,
         part_atom_types,
+        family_summary,
         has_transmission_data,
         partition_streams,
         partition_gzip_members,
         partition_elements_sample,
     })
+}
+
+/// Extracts structured `BasicFileInfoDetails` from parsed UTF-16LE key-value lines.
+pub fn extract_basic_file_info_details(kv: &BTreeMap<String, String>) -> BasicFileInfoDetails {
+    let find = |needle: &str| -> Option<String> {
+        kv.iter()
+            .find(|(k, _)| k.to_ascii_lowercase().contains(needle))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let revit_build = find("revit build").or_else(|| find("build"));
+    let format_year = find("format")
+        .and_then(|v| {
+            v.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+        })
+        .or_else(|| {
+            revit_build.as_deref().and_then(|b| {
+                b.split(|c: char| !c.is_ascii_digit()).find_map(|tok| {
+                    let y = tok.parse::<u32>().ok()?;
+                    (2008..=2040).contains(&y).then_some(y)
+                })
+            })
+        });
+    BasicFileInfoDetails {
+        format_year,
+        revit_build,
+        worksharing: find("worksharing"),
+        username: find("username"),
+        central_model_path: find("central model path"),
+        last_save_path: find("last save path"),
+        locale: find("locale"),
+        unique_document_guid: find("unique document guid"),
+    }
+}
+
+/// Builds a clean-room `.rfa` family metadata & geometry bounding-box summary.
+pub fn build_family_geometry_summary(
+    has_part_atom: bool,
+    part_atom_bytes: Option<&[u8]>,
+    partition_records: &[PartitionElementRecord],
+) -> FamilyGeometrySummary {
+    let mut summary = FamilyGeometrySummary {
+        is_family_file: has_part_atom,
+        ..FamilyGeometrySummary::default()
+    };
+    if let Some(raw) = part_atom_bytes {
+        let text = String::from_utf8_lossy(raw);
+        if let Some(t) = extract_xml_tag_text(&text, "title") {
+            summary.family_title = Some(t);
+        }
+        if let Some(c) = extract_xml_tag_text(&text, "category") {
+            summary.category = Some(c);
+        }
+        // Extract unique <A:param displayName="..."> or <param name="..."> tokens
+        let mut cursor = text.as_ref();
+        while let Some(pos) = cursor.find("displayName=\"") {
+            let after = &cursor[pos + 13..];
+            if let Some(end) = after.find('"') {
+                let name = after[..end].trim().to_string();
+                if !name.is_empty() && !summary.parameter_names.contains(&name) {
+                    summary.parameter_names.push(name);
+                }
+                cursor = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    let mut union: Option<[f64; 6]> = None;
+    for rec in partition_records {
+        if let Some(bb) = rec.bbox_ft {
+            summary.partition_bbox_count += 1;
+            union = Some(match union {
+                None => bb,
+                Some(u) => [
+                    u[0].min(bb[0]),
+                    u[1].min(bb[1]),
+                    u[2].min(bb[2]),
+                    u[3].max(bb[3]),
+                    u[4].max(bb[4]),
+                    u[5].max(bb[5]),
+                ],
+            });
+        }
+    }
+    summary.union_bbox_ft = union;
+    summary
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = xml.find(&open)? + open.len();
+    let e = xml[s..].find(&close)?;
+    let val = xml[s..s + e].trim();
+    (!val.is_empty()).then(|| val.to_string())
 }
 
 /// Strips Revit's 353-byte ECC trailer at the end of every 65,249-byte page.
@@ -288,7 +434,8 @@ pub fn decode_partition_stream(
     let mut records = Vec::new();
     let mut i = 0usize;
 
-    while i + 10 < depaged.len() {
+    const MAX_GZIP_MEMBERS: usize = 128;
+    while i + 10 < depaged.len() && members < MAX_GZIP_MEMBERS {
         if depaged[i] == 0x1F && depaged[i + 1] == 0x8B && depaged[i + 2] == 0x08 {
             if let Some(inflated) = inflate_gzip_member_bounded(&depaged[i..], 2 * 1024 * 1024) {
                 members += 1;
@@ -394,16 +541,22 @@ pub fn parse_part_atom_types(bytes: &[u8]) -> Vec<String> {
     let mut rest = text.as_ref();
     while let Some(part_pos) = rest.find("<A:part") {
         rest = &rest[part_pos + 7..];
-        if let Some(t_start) = rest.find("<title>") {
-            let after = &rest[t_start + 7..];
+        let part_end = rest.find("</A:part>").unwrap_or(rest.len());
+        let block = &rest[..part_end];
+        if let Some(t_start) = block.find("<title>") {
+            let after = &block[t_start + 7..];
             if let Some(t_end) = after.find("</title>") {
                 let name = after[..t_end].trim();
                 if !name.is_empty() {
                     types.push(name.to_string());
                 }
-                rest = &after[t_end + 8..];
             }
         }
+        rest = if part_end < rest.len() {
+            &rest[part_end + 9..]
+        } else {
+            ""
+        };
     }
     types
 }
@@ -728,7 +881,7 @@ mod tests {
 
     #[test]
     fn parses_synthetic_revit_cfb_container() {
-        let info = "Format: 2026\nBuild: 20260412_1515(x64)\nWorksharing: Not enabled\nUsername: architect\n";
+        let info = "Format: 2026\nBuild: 20260412_1515(x64)\nWorksharing: Not enabled\nUsername: architect\nLocale when saved: ENU\nCentral Model Path: \\\\srv\\models\\HQ.rvt\n";
         let bytes = build_synthetic_rvt_cfb(info);
         let res = inspect_rvt_bytes(&bytes).unwrap();
         assert_eq!(res.major_version, 3);
@@ -741,6 +894,11 @@ mod tests {
             res.basic_file_info.get("Worksharing").map(String::as_str),
             Some("Not enabled")
         );
+        let details = &res.basic_file_info_details;
+        assert_eq!(details.format_year, Some(2026));
+        assert_eq!(details.locale.as_deref(), Some("ENU"));
+        assert!(!details.is_saved_in_later_version(2026));
+        assert!(details.is_saved_in_later_version(2024));
     }
 
     #[test]

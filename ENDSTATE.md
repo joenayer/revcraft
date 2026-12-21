@@ -25,8 +25,15 @@ RevCraft is a pure-Rust, zero-bloat, AI-agent-native BIM engine targeting **110%
   - BS 8666:2020 Bar Bending Schedules (`revcraft bbs`, Table 2 mandrel lookup, Table 3 shape codes `00`/`11`/`21`/`51`/`63`/`99` + seismic 135° links) and Nemetschek SAF v2.1.0 structural analytical export (`revcraft saf`, 3D spatial-hash node snapping + 7-sheet CSV/JSON/Markdown bundle).
   - Git-native CRDT BIM worksharing (`refs/revcraft/worksets/*`, Hybrid Logical Clock, provably commutative/associative/idempotent LWW-Element-Map, CAS `git update-ref`, `revcraft workset claim|relinquish|status|sync`).
 
-## Wave 4 Targets
-- Sloped glazing curtain systems & parametric mullion/transom topology.
-- Native binary `.xlsx` SAF workbook writer & Eurocode 2 / ACI 318 ULS/SLS structural design checks.
-- Multi-story stair/railing detailing & clean-room `.rvt` `BasicFileInfo` + family geometry extraction.
-- Browser WebGPU/Canvas live viewer powered by `@revcraft/wasm`.
+- **Wave 4 (v0.4.0)**:
+  - Sloped glazing curtain systems (`sloped_glazing`/`curtain_system`) with continuous mullions, trimmed inner-face transoms, IGU panels, and IFC4X3 `IFCCURTAINWALL` / `IFCROOF(.USERDEFINED.)` `'SLOPEDGLAZING'` aggregation; plus multi-story `Straight`/`LShape`/`UShape` stairs with intermediate landings and IBC 2024 guard/handrails.
+  - Native pure-Rust OOXML binary `.xlsx` SAF v2.1.0 writer (8 sheets, DEFLATE + CRC-32, zero external Excel crates) and Eurocode 2 (EN 1992-1-1) + ACI 318-19 ULS/SLS structural design checks (`revcraft design`, MCP `inspect(design=...)`, WASM `eval_design_json` + `eval_to_saf_xlsx`).
+  - Clean-room `.rvt`/`.rfa` `BasicFileInfoDetails` decoding (`is_saved_in_later_version`), `RevitPreview*` prefix detection, and `.rfa` `PartAtom`/`Partitions/*` `FamilyGeometrySummary`.
+  - CRDT causal stability barrier tombstone GC (`compact_stable_tombstones`, `delta_since`, `revcraft workset compact`) and zero-dependency browser `@revcraft/wasm` WebGL2 viewer (`web/viewer/index.html`, `web/viewer/viewer.js`).
+  - 3 new domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (20 total repo-local skills).
+
+## Wave 5 Targets
+- Full nonlinear P-Delta / 3D matrix stiffness FEA solver (direct stiffness method for SAF frames) and automated rebar detailing from ULS envelopes.
+- Revit `.rfa` parametric family B-Rep extrusion/revolve/sweep/blend decoding from clean-room partition streams.
+- Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer.
+- Interactive 2D plan/section sheet viewport and click-to-inspect BIM properties in `web/viewer/`.

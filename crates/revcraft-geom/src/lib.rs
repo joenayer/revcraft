@@ -1,10 +1,15 @@
 //! Layer 0: Pure-Rust f64 geometry kernel, watertight mesh primitives,
 //! wall-opening boolean subdivision, 2D polygon ops, and topological invariants.
 
+pub mod curtain_stair;
 pub mod curve;
 pub mod hlr;
 pub mod wave2;
 
+pub use curtain_stair::{
+    CurtainGeometry, CurtainSystemSpec, GridLayout, MultiStairGeometry, MultiStairSpec,
+    StairTopology, build_curtain_system, build_multi_story_stair, compute_grid_stations,
+};
 pub use curve::{ResolvedArc, WallCurve, arc_from_bulge, resolve_arc_3pt};
 pub use hlr::{
     CutLoop, EdgeKind, HlrConfig, HlrResult, ProjectedSegment, SectionPlane, ViewPreset,

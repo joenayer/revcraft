@@ -1,7 +1,11 @@
 # RevCraft Local BIM/IFC & Revit-Parity Skills
 
-Installed directly in the repository because the global Gemini Skills Manager account is at the 100-skill cap.
+Installed directly in the repository (21 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
 All skills below are pure Markdown (zero executable scripts) and carry preserved MIT licenses under `licenses/`.
+
+## RevCraft Workspace Overview Skill (1)
+
+- `revcraft-bim-ifc` — RevCraft workspace BIM/IFC overview and index
 
 ## Core IFC Skills (12) — `Impertio-Studio/IFC-Claude-Skill-Package` (MIT)
 
@@ -33,3 +37,9 @@ License: `licenses/IFC-Claude-Skill-Package-MIT.LICENSE`
 - `revit-walls-from-description` — Turning text descriptions/coordinates into wall segments
 
 License: `licenses/Autodesk--mcp-MIT.LICENSE`
+
+## RevCraft-Native Domain Skills (3) — Wave 4
+
+- `structural-fea-code-design` — Eurocode 2 (EN 1992-1-1) & ACI 318-19 ULS/SLS structural design checks + pure-Rust OOXML `.xlsx` SAF v2.1.0 writer
+- `arch-hlr-curtain-wall-detailing` — Parametric sloped glazing curtain wall topology, IBC 2024 / ADA 2010 multi-story stairs & railings, IFC4X3 mapping, and ISO 128 HLR linework
+- `distributed-crdt-git-sync` — $\delta$-CRDTs, Hybrid Logical Clocks, causal stability barrier tombstone GC, atomic `git update-ref` CAS, and multi-discipline BIM conflict semantics

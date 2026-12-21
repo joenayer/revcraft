@@ -5,11 +5,14 @@ use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_csv, qto_to_markdown,
 };
 use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
+use revcraft_bim::structural_code::{
+    DesignCode, check_model_structural_codes, structural_report_to_markdown,
+};
 use revcraft_engine::Session;
 use revcraft_engine::crdt::{CrdtBimDoc, read_git_workset_refs, write_git_workset_ref};
 use revcraft_engine::diff::{diff_models, diff_to_markdown};
 use revcraft_formats::pdf::ViewPreset;
-use revcraft_formats::{export_schedule_csv, glb, ifc, pdf, rvt_cfb, saf, svg};
+use revcraft_formats::{export_schedule_csv, glb, ifc, pdf, rvt_cfb, saf, saf_xlsx, svg};
 use revcraft_lang::{GRAMMAR_GBNF, SPEC_CORE, eval_script, topic_doc};
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -27,6 +30,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "qto" => cmd_qto(&args[1..]),
         "bbs" => cmd_bbs(&args[1..]),
+        "design" => cmd_design(&args[1..]),
         "saf" => cmd_saf(&args[1..]),
         "workset" => cmd_workset(&args[1..]),
         "rvt-inspect" => cmd_rvt_inspect(&args[1..]),
@@ -57,8 +61,9 @@ USAGE:
   revcraft check <SCRIPT.rcp|.ifc> [--format text|json|sarif] [--strict-metric]
   revcraft qto <SCRIPT.rcp|.ifc> [--format md|csv|json] [--cci <FLOAT>]
   revcraft bbs <SCRIPT.rcp|.ifc> [--format md|csv|json] [--rounding ceil25|nearest25] [--strict-bs8666]
-  revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--out <DIR>]
-  revcraft workset <claim|relinquish|status|sync> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
+  revcraft design <SCRIPT.rcp|.ifc> [--code ec2|aci318|both] [--format md|json]
+  revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--xlsx <FILE.xlsx>] [--out <DIR>]
+  revcraft workset <claim|relinquish|status|sync|compact> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
   revcraft rvt-inspect <FILE.rvt|.rfa> [--json]
   revcraft ifc-import <FILE.ifc> [--out model.glb|sheet.pdf|plan.svg]
   revcraft spec [--gbnf | --topic <arch|struct|mep|families|views|formats|invariants>]
@@ -336,6 +341,7 @@ fn cmd_saf(args: &[String]) -> ExitCode {
     let mut snap_tol_mm = 10.0_f64;
     let mut support = "fixed".to_string();
     let mut out_dir: Option<PathBuf> = None;
+    let mut xlsx_path: Option<PathBuf> = None;
     let mut path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -372,6 +378,14 @@ fn cmd_saf(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            "--xlsx" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    xlsx_path = Some(PathBuf::from(v));
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
             flag if flag.starts_with('-') => {
                 eprintln!("unknown flag: {flag}");
                 return ExitCode::from(2);
@@ -392,9 +406,38 @@ fn cmd_saf(args: &[String]) -> ExitCode {
         }
     };
     let saf_model = saf::extract_saf_model(&model, snap_tol_mm * 1e-3, &support);
+    if let Some(xp) = xlsx_path {
+        let bytes = saf_xlsx::export_saf_xlsx(&saf_model);
+        if let Some(parent) = xp.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("mkdir {} failed: {e}", parent.display());
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::write(&xp, &bytes) {
+            eprintln!("write {} failed: {e}", xp.display());
+            return ExitCode::from(1);
+        }
+        println!(
+            "SAF XLSX written to {} ({} bytes)",
+            xp.display(),
+            bytes.len()
+        );
+        if out_dir.is_none() {
+            return ExitCode::SUCCESS;
+        }
+    }
     if let Some(dir) = out_dir {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("mkdir {} failed: {e}", dir.display());
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::write(
+            dir.join("saf_model.xlsx"),
+            saf_xlsx::export_saf_xlsx(&saf_model),
+        ) {
+            eprintln!("write saf_model.xlsx failed: {e}");
             return ExitCode::from(1);
         }
         if let Err(e) = std::fs::write(
@@ -441,7 +484,7 @@ fn cmd_saf(args: &[String]) -> ExitCode {
 fn cmd_workset(args: &[String]) -> ExitCode {
     let Some(action) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: revcraft workset <claim|relinquish|status|sync> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]"
+            "usage: revcraft workset <claim|relinquish|status|sync|compact> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]"
         );
         return ExitCode::from(2);
     };
@@ -553,10 +596,90 @@ fn cmd_workset(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "compact" => {
+            let active_peers: Vec<&str> = refs
+                .iter()
+                .map(|(_, doc)| doc.clock.peer.as_str())
+                .collect();
+            let pruned = merged.compact_stable_tombstones(&active_peers);
+            match write_git_workset_ref(&repo, &merged) {
+                Ok(oid) => {
+                    println!(
+                        "compacted peer '{peer}': pruned={pruned} stable tombstones (active={}, blob={oid})",
+                        merged.active_elements().len(),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("compact failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         other => {
             eprintln!("unknown workset action: {other}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn cmd_design(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut code = DesignCode::Both;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    format = v.to_ascii_lowercase();
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
+            "--code" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    code = DesignCode::parse(v);
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!(
+            "usage: revcraft design <SCRIPT.rcp|.ifc> [--code ec2|aci318|both] [--format md|json]"
+        );
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let report = check_model_structural_codes(&model, code);
+    if format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        print!("{}", structural_report_to_markdown(&report));
+    }
+    if report.total_fail == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
     }
 }
 

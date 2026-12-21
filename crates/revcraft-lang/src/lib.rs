@@ -3,12 +3,12 @@
 
 use revcraft_bim::formula::{eval_formula, solve_formulas};
 use revcraft_bim::{
-    Category, Ceiling, Door, Duct, FamilyDef, FamilyInstance, Floor, Foundation, GridLine, Level,
-    MepSystem, Pipe, Roof, Room, SheetDef, Stair, StructuralBeam, StructuralColumn, ViewDef, Wall,
-    Window,
+    Category, Ceiling, CurtainSystem, Door, Duct, FamilyDef, FamilyInstance, Floor, Foundation,
+    GridLine, Level, MepSystem, Pipe, Roof, Room, SheetDef, Stair, StructuralBeam,
+    StructuralColumn, ViewDef, Wall, Window,
 };
 use revcraft_engine::{Observation, Session};
-use revcraft_geom::{LengthUnit, Vec2, Vec3, WallCurve, arc_from_bulge};
+use revcraft_geom::{LengthUnit, StairTopology, Vec2, Vec3, WallCurve, arc_from_bulge};
 use std::collections::BTreeMap;
 use std::time::Instant;
 use thiserror::Error;
@@ -30,7 +30,7 @@ Use inspect(topic=\"arch|struct|mep|families|views|formats|invariants\") for ful
 pub fn topic_doc(topic: &str) -> &'static str {
     match topic.trim().to_ascii_lowercase().as_str() {
         "arch" => {
-            "Architecture: level(name, elev), grid(name, (x0,y0), (x1,y1)), wall(name, (x0,y0), (x1,y1), level=, h=, t=, type=, mark=, curtain=false), pipe | door(name, at=, w=, h=, sill=0, swing=\"left\", fire=\"1HR\") | window(name, at=, w=, h=, sill=0.9, u=1.4), floor(name, [(x,y)...], level=, t=), roof(name, [...], level=, t=, slope=), ceiling(name, [...], level=, offset=), stair(name, (x0,y0), (x1,y1), base=, top=, w=, risers=), room(name, number=, level=, dept=, poly=[...], h=)."
+            "Architecture: level(name, elev), grid(name, (x0,y0), (x1,y1)), wall(name, (x0,y0), (x1,y1), level=, h=, t=, type=, mark=, curtain=false), sloped_glazing(name, (x0,y0), (x1,y1), level=, h=, slope=15, u_spacing=1.5, v_spacing=1.2) | door(name, at=, w=, h=, sill=0, swing=\"left\", fire=\"1HR\") | window(name, at=, w=, h=, sill=0.9, u=1.4), floor(name, [(x,y)...], level=, t=), roof(name, [...], level=, t=, slope=), ceiling(name, [...], level=, offset=), stair(name, (x0,y0), (x1,y1), base=, top=, w=, risers=, topology=\"straight|u_return|l_winder\", stories=1, railings=true), room(name, number=, level=, dept=, poly=[...], h=)."
         }
         "struct" => {
             "Structure: column(name, (x,y), base=, top=, w=, d=, h=, circular=false, mat=), beam(name, (x0,y0,z0), (x1,y1,z1), level=, w=, d=, profile=, mat=), foundation(name, (x,y), level=, w=, l=, d=, mat=)."
@@ -45,7 +45,7 @@ pub fn topic_doc(topic: &str) -> &'static str {
             "Views & Sheets: view(name, kind=\"FloorPlan|Section|3D\", level=, cut=1.2, scale=100), sheet(number, title=, size=\"ARCH D\", views=[\"L1_Plan\"])."
         }
         "formats" => {
-            "Formats: .ifc (IFC4X3_ADD2 STEP), .glb (glTF 2.0 PBR + BIM extras), .obj, .dxf (AIA layered R2000), .svg (cut-plane architectural floor plan + titleblock), .png (headless software 3D render), .csv (BOQ/Schedules), .json (model dump), .rvt/.rfa (clean-room OLE2 CFB inspection)."
+            "Formats: .ifc (IFC4X3_ADD2 STEP), .glb (glTF 2.0 PBR + BIM extras), .obj, .dxf (AIA layered R2000), .svg (cut-plane architectural floor plan + titleblock), .pdf (Vector PDF 1.7 + analytic HLR sections), .png (headless software 3D render), .saf (SAF v2.1.0 JSON), .xlsx (native OOXML SAF v2.1.0 workbook), .csv (BOQ/Schedules), .json (model dump), .rvt/.rfa (clean-room OLE2 CFB inspection)."
         }
         "invariants" => {
             "Strict Invariants (exit code 3): EMPTY_MODEL, MISSING_LEVEL, NEGATIVE_DIMENSION, ORPHAN_HOSTED_ELEMENT, HOST_OUT_OF_BOUNDS, OPENING_OVERLAP, INVALID_LEVEL_SPAN, NON_MANIFOLD_SOLID; Warnings: STAIR_CODE_VIOLATION, DUPLICATE_MARK, HARD_CLASH."
@@ -413,6 +413,44 @@ fn eval_call(
                 },
             );
         }
+        "sloped_glazing" | "curtain_system" => {
+            let name = get_str(&pos, &kw, 0, "name", "SG1");
+            let start = get_pt2(&pos, &kw, 1, "start", Vec2::ZERO);
+            let end = get_pt2(&pos, &kw, 2, "end", Vec2::new(6.0, 0.0));
+            let level = get_str(&pos, &kw, 3, "level", "L1");
+            let h = get_num(&pos, &kw, 4, "h", 3.6);
+            let slope = get_num(
+                &pos,
+                &kw,
+                5,
+                "slope",
+                if cmd == "sloped_glazing" { 15.0 } else { 0.0 },
+            );
+            let u_spacing = get_num(&pos, &kw, 6, "u_spacing", 1.5);
+            let v_spacing = get_num(&pos, &kw, 7, "v_spacing", 1.2);
+            let mullion_w = get_num(&pos, &kw, 8, "mullion_w", 0.06);
+            let mullion_d = get_num(&pos, &kw, 9, "mullion_d", 0.14);
+            let m = session.model_mut();
+            let id = m.alloc_id();
+            let phase = m.active_phase.clone();
+            m.curtain_systems.insert(
+                name.clone(),
+                CurtainSystem {
+                    id,
+                    name,
+                    level,
+                    start,
+                    end,
+                    height_m: h,
+                    slope_deg: slope,
+                    u_spacing_m: u_spacing,
+                    v_spacing_m: v_spacing,
+                    mullion_width_m: mullion_w,
+                    mullion_depth_m: mullion_d,
+                    phase,
+                },
+            );
+        }
         "stair" => {
             let name = get_str(&pos, &kw, 0, "name", "ST1");
             let start = get_pt2(&pos, &kw, 1, "start", Vec2::ZERO);
@@ -421,6 +459,14 @@ fn eval_call(
             let top = get_str(&pos, &kw, 4, "top", "L2");
             let w = get_num(&pos, &kw, 5, "w", 1.2);
             let risers = get_num(&pos, &kw, 6, "risers", 17.0).max(1.0) as usize;
+            let topo_s = get_str(&pos, &kw, 7, "topology", "straight");
+            let topology = match topo_s.to_ascii_lowercase().as_str() {
+                "u_return" | "u-return" | "u_shape" | "u" | "switchback" => StairTopology::UShape,
+                "l_winder" | "l-winder" | "l_shape" | "l" => StairTopology::LShape,
+                _ => StairTopology::Straight,
+            };
+            let stories = get_num(&pos, &kw, 8, "stories", 1.0).max(1.0) as usize;
+            let include_railings = get_bool(&kw, "railings", true);
             let m = session.model_mut();
             let id = m.alloc_id();
             let phase = m.active_phase.clone();
@@ -435,6 +481,9 @@ fn eval_call(
                     end,
                     width_m: w,
                     risers,
+                    topology,
+                    stories,
+                    include_railings,
                     phase,
                 },
             );

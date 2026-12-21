@@ -117,6 +117,12 @@ pub struct CrdtBimDoc {
     pub workset_claims: BTreeMap<String, LwwEntry<Option<String>>>,
     /// Window (ms) within which two edits from distinct peers are flagged as concurrent.
     pub conflict_window_ms: u64,
+    /// Per-peer acknowledgment vector (`ack_peer -> (origin_peer -> physical_ms)`)
+    /// used to compute the causal stability barrier for safe tombstone GC.
+    /// Maps `ack_peer -> (origin_peer -> (ts_ms, counter))` so same-millisecond burst edits
+    /// with `counter > 0` are never prematurely garbage-collected.
+    #[serde(default)]
+    pub ack_vector: BTreeMap<String, BTreeMap<String, (u64, u32)>>,
 }
 
 impl CrdtBimDoc {
@@ -127,6 +133,88 @@ impl CrdtBimDoc {
             tombstones: BTreeMap::new(),
             workset_claims: BTreeMap::new(),
             conflict_window_ms: 60_000,
+            ack_vector: BTreeMap::new(),
+        }
+    }
+
+    /// Records that `ack_peer` has causally observed all mutations from `origin_peer`
+    /// up to `(observed_ms, observed_counter)` (monotonic pointwise max).
+    pub fn record_ack(
+        &mut self,
+        ack_peer: &str,
+        origin_peer: &str,
+        observed_ms: u64,
+        observed_counter: u32,
+    ) {
+        let entry = self
+            .ack_vector
+            .entry(ack_peer.to_string())
+            .or_default()
+            .entry(origin_peer.to_string())
+            .or_insert((0, 0));
+        if (observed_ms, observed_counter) > *entry {
+            *entry = (observed_ms, observed_counter);
+        }
+    }
+
+    /// Compacts only tombstones that have crossed the causal stability barrier across all
+    /// `active_peers` (`forall j in active_peers: ack_vector[j][tomb.peer] >= (tomb.ts_ms, tomb.counter)`).
+    /// Returns the number of safely garbage-collected tombstones.
+    pub fn compact_stable_tombstones(&mut self, active_peers: &[&str]) -> usize {
+        if active_peers.is_empty() {
+            return 0;
+        }
+        let before = self.tombstones.len();
+        self.tombstones.retain(|key, tomb| {
+            let tomb_ver = (tomb.ts_ms, tomb.counter);
+            let stable = active_peers.iter().all(|peer| {
+                self.ack_vector
+                    .get(*peer)
+                    .and_then(|m| m.get(&tomb.peer))
+                    .is_some_and(|&ack_ver| ack_ver >= tomb_ver)
+            });
+            if stable {
+                // Also drop any superseded older element payload
+                if let Some(el) = self.elements.get(key)
+                    && el.clock <= *tomb
+                {
+                    self.elements.remove(key);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        before.saturating_sub(self.tombstones.len())
+    }
+
+    /// Extracts a delta-state `CrdtBimDoc` containing only elements, tombstones, and claims
+    /// strictly newer than `(since_ms, 0)` (including same-millisecond `counter > 0` mutations)
+    /// for bandwidth-efficient Git-ref delta shipping.
+    pub fn delta_since(&self, since_ms: u64) -> Self {
+        let since = (since_ms, 0u32);
+        Self {
+            clock: self.clock.clone(),
+            elements: self
+                .elements
+                .iter()
+                .filter(|(_, e)| (e.clock.ts_ms, e.clock.counter) > since)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            tombstones: self
+                .tombstones
+                .iter()
+                .filter(|(_, c)| (c.ts_ms, c.counter) > since)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            workset_claims: self
+                .workset_claims
+                .iter()
+                .filter(|(_, c)| (c.clock.ts_ms, c.clock.counter) > since)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            conflict_window_ms: self.conflict_window_ms,
+            ack_vector: BTreeMap::new(),
         }
     }
 
@@ -336,6 +424,26 @@ impl CrdtBimDoc {
             }
         }
 
+        // 5. Merge causal stability ack_vector (pointwise max) and record our observation of remote.
+        for (ack_peer, origins) in &remote.ack_vector {
+            for (origin_peer, &(obs_ms, obs_ctr)) in origins {
+                self.record_ack(ack_peer, origin_peer, obs_ms, obs_ctr);
+            }
+        }
+        let local_peer = self.clock.peer.clone();
+        self.record_ack(
+            &local_peer,
+            &remote.clock.peer,
+            remote.clock.ts_ms,
+            remote.clock.counter,
+        );
+        self.record_ack(
+            &local_peer,
+            &local_peer,
+            self.clock.ts_ms,
+            self.clock.counter,
+        );
+
         MergeReport {
             merged_elements,
             merged_tombstones,
@@ -534,5 +642,34 @@ mod tests {
         // Re-add ticks past tombstone and revives Door:D1
         ab_c.upsert_element("Door:D1", patch("Doors", "Arch", "{\"w\":1.0}"), 3_010);
         assert!(ab_c.is_live("Door:D1"));
+    }
+
+    #[test]
+    fn causal_stability_barrier_gc_and_delta_extraction() {
+        let mut a = CrdtBimDoc::new("peer-a", 1_000);
+        let mut b = CrdtBimDoc::new("peer-b", 1_000);
+
+        a.upsert_element("Wall:W1", patch("Walls", "Arch", "{}"), 1_010);
+        a.delete_element("Wall:W1", 1_020);
+        a.upsert_element("Wall:W2", patch("Walls", "Arch", "{}"), 1_050);
+
+        // Delta since 1_015 should contain tombstone for Wall:W1 and upsert for Wall:W2
+        let delta = a.delta_since(1_015);
+        assert!(delta.tombstones.contains_key("Wall:W1"));
+        assert!(delta.elements.contains_key("Wall:W2"));
+        assert!(!delta.elements.contains_key("Wall:W1"));
+
+        // Before peer-b acks peer-a >= (1_020, 0), tombstone must NOT be compacted
+        a.record_ack("peer-a", "peer-a", 1_050, 0);
+        assert_eq!(a.compact_stable_tombstones(&["peer-a", "peer-b"]), 0);
+        assert!(a.tombstones.contains_key("Wall:W1"));
+
+        // Once peer-b merges delta (which auto-records peer-b's ack) and peer-a merges peer-b back,
+        // tombstone crosses the causal stability barrier and is safely GC'd.
+        b.merge(&delta, 1_060);
+        a.merge(&b, 1_070);
+        assert_eq!(a.compact_stable_tombstones(&["peer-a", "peer-b"]), 1);
+        assert!(!a.tombstones.contains_key("Wall:W1"));
+        assert!(a.is_live("Wall:W2"));
     }
 }

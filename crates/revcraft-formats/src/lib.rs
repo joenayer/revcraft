@@ -8,6 +8,7 @@ pub mod pdf;
 pub mod png_render;
 pub mod rvt_cfb;
 pub mod saf;
+pub mod saf_xlsx;
 pub mod step;
 pub mod svg;
 

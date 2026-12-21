@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0] - 2026-12-21
+### Added
+- **Sloped Glazing & Curtain Wall Systems**: Tilted 3D plane-frame B-Rep builder (`revcraft_geom::curtain_stair`) with continuous mullions, trimmed inner-face transoms, inset IGU glazing panels, `sloped_glazing(...)` / `curtain_system(...)` DSL commands, and IFC4X3 `IFCCURTAINWALL` / `IFCROOF(..., .USERDEFINED.)` `'SLOPEDGLAZING'` + `IFCRELAGGREGATES` decomposition (`IFCMEMBER` + `IFCPLATE`).
+- **Multi-Story Stairs & IBC 2024 Railings**: Straight, L-shape (`l_winder`), and U-shape (`u_return`) multi-story stair generator with intermediate landings, closed guard/handrail balusters meeting IBC 2024 §§1011/1014/1015, and IFC4X3 `IFCSTAIR` -> `IFCSTAIRFLIGHT` + `IFCSLAB(.LANDING.)` + `IFCRAILING(.GUARDRAIL.)`.
+- **Eurocode 2 (EN 1992-1-1) & ACI 318-19 Structural Design Engine**: Deterministic ULS flexure, ULS shear (with and without stirrups), short tied column axial capacity & slenderness, and SLS span-to-depth deflection checks (`revcraft design --code ec2|aci318|both`, MCP `inspect(design=...)`, WASM `eval_design_json`).
+- **Native Pure-Rust OOXML `.xlsx` SAF v2.1.0 Writer**: Zero-external-XLSX-crate binary OOXML ZIP + DEFLATE + IEEE 802.3 CRC-32 generator (`revcraft_formats::saf_xlsx`) emitting 8 compliant SAF sheets (including row-oriented `Model` sheet) via `revcraft saf --xlsx`, `revcraft eval --out model.xlsx`, MCP `export`, and WASM `eval_to_saf_xlsx`.
+- **Clean-Room `.rvt`/`.rfa` `BasicFileInfo` & Family Geometry**: Structured `BasicFileInfoDetails` decoding (`format_year`, `build`, `locale`, `worksharing`, `central_model_path`, `is_saved_in_later_version`), `RevitPreview*` prefix matching, and `.rfa` `PartAtom` / `Partitions/*` `FamilyGeometrySummary`.
+- **CRDT Causal Stability Barrier GC & Delta Extraction**: `ack_vector`, `record_ack`, `compact_stable_tombstones`, `delta_since`, and `revcraft workset compact`.
+- **Browser `@revcraft/wasm` WebGL2 Viewer**: Zero-dependency vanilla ES2022 + WebGL2 viewer (`web/viewer/index.html`, `web/viewer/viewer.js`) with `dFdx`/`dFdy` flat-shaded B-Rep lighting, live `RevCraft-Pipe` evaluation, EC2/ACI 318 readout, and one-click `.ifc`/`.xlsx`/`.glb`/`.pdf` client-side exports.
+- **3 New Repo-Local BIM Domain Skills**: `structural-fea-code-design`, `arch-hlr-curtain-wall-detailing`, and `distributed-crdt-git-sync` under `.agents/skills/` (indexed in `AGENTS.md`).
+
 ## [0.3.0] - 2026-12-21
 ### Added
 - **Analytic HLR Sections & Elevations on Vector PDF 1.7**: BVH-accelerated 2D Cyrus-Beck segment-interval hidden-line removal (`revcraft_geom::hlr`) with section-plane cut-loop poché, orthographic view presets (`north`, `south`, `east`, `west`, `section-aa`), optional dashed hidden lines (`--hidden-lines`), and level datum tags.

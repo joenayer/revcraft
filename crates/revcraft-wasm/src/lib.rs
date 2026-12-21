@@ -3,10 +3,12 @@
 
 use revcraft_bim::analysis::{check_building_code, code_report_to_sarif, compute_qto};
 use revcraft_bim::bbs::{RoundingMode, generate_bbs_for_model};
+use revcraft_bim::structural_code::{DesignCode, check_model_structural_codes};
 use revcraft_engine::Session;
 use revcraft_formats::pdf::ViewPreset;
-use revcraft_formats::{glb, ifc, pdf, saf, svg};
+use revcraft_formats::{glb, ifc, pdf, saf, saf_xlsx, svg};
 use revcraft_lang::eval_script;
+use serde_json::json;
 use wasm_bindgen::prelude::*;
 
 /// Evaluates a `RevCraft-Pipe` script and returns an IFC4X3 STEP document.
@@ -108,6 +110,78 @@ pub fn eval_saf_json(
         support_type.as_deref().unwrap_or("fixed"),
     );
     serde_json::to_string_pretty(&saf_m).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Exports a native OOXML binary `.xlsx` SAF v2.1.0 workbook directly in the browser.
+#[wasm_bindgen]
+pub fn eval_to_saf_xlsx(
+    script: &str,
+    snap_tol_mm: f64,
+    support_type: Option<String>,
+) -> Result<Vec<u8>, JsValue> {
+    let session = eval_strict(script)?;
+    let saf_m = saf::extract_saf_model(
+        session.model(),
+        snap_tol_mm * 1e-3,
+        support_type.as_deref().unwrap_or("fixed"),
+    );
+    Ok(saf_xlsx::export_saf_xlsx(&saf_m))
+}
+
+/// Runs Eurocode 2 (EN 1992-1-1) & ACI 318-19 structural ULS/SLS design checks as JSON.
+#[wasm_bindgen]
+pub fn eval_design_json(script: &str, code: Option<String>) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let dc = DesignCode::parse(code.as_deref().unwrap_or("both"));
+    let report = check_model_structural_codes(session.model(), dc);
+    serde_json::to_string_pretty(&report).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Evaluates a `RevCraft-Pipe` script and returns a compact WebGL2-ready mesh scene JSON.
+#[wasm_bindgen]
+pub fn eval_to_mesh_json(script: &str) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let model = session.model();
+    let built = model.build_meshes();
+    let bbox = model.model_bbox();
+    let (bbox_min, bbox_max) = bbox.map_or(([0.0_f32; 3], [1.0_f32; 3]), |b| {
+        (
+            [b.min.x as f32, b.min.y as f32, b.min.z as f32],
+            [b.max.x as f32, b.max.y as f32, b.max.z as f32],
+        )
+    });
+    let meshes: Vec<serde_json::Value> = built
+        .into_iter()
+        .map(|(name, cat, _id, mesh)| {
+            let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
+            for v in &mesh.vertices {
+                positions.push(v.x as f32);
+                positions.push(v.y as f32);
+                positions.push(v.z as f32);
+            }
+            let mut indices = Vec::with_capacity(mesh.triangles.len() * 3);
+            for t in &mesh.triangles {
+                indices.push(t[0]);
+                indices.push(t[1]);
+                indices.push(t[2]);
+            }
+            json!({
+                "name": name,
+                "category": format!("{cat:?}"),
+                "color": mesh.color,
+                "positions": positions,
+                "indices": indices,
+            })
+        })
+        .collect();
+    let scene = json!({
+        "project": model.project_name,
+        "elements": model.total_elements(),
+        "bbox_min": bbox_min,
+        "bbox_max": bbox_max,
+        "meshes": meshes,
+    });
+    serde_json::to_string(&scene).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 fn eval_strict(script: &str) -> Result<Session, JsValue> {
