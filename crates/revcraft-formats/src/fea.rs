@@ -46,6 +46,36 @@ pub struct FeaLoadOptions {
     pub slab_pressure_kpa: f64,
     /// Optional point loads applied directly at named SAF nodes.
     pub nodal_loads: Vec<NodalLoad>,
+    /// Enable iterative geometric-stiffness P-Delta second-order analysis (`K_eff = K + K_G(N)`).
+    #[serde(default)]
+    pub p_delta: bool,
+    /// Maximum P-Delta iterations (default `20`).
+    #[serde(default = "default_p_delta_max_iters")]
+    pub p_delta_max_iters: usize,
+    /// Relative displacement convergence tolerance for P-Delta (default `1e-5`).
+    #[serde(default = "default_p_delta_tol")]
+    pub p_delta_tol: f64,
+    /// Number of lowest natural eigenmodes to extract via pure-Rust Subspace Iteration (`0` = skip).
+    #[serde(default)]
+    pub modal_modes: usize,
+    /// Optional total lateral seismic/wind base shear in global `+X` (kN), distributed by story height.
+    #[serde(default)]
+    pub lateral_x_kn: f64,
+    /// Allowable inter-story drift ratio `Δ / h` (default `0.020` per ASCE 7 Table 12.12-1 RC I/II).
+    #[serde(default = "default_story_drift_limit")]
+    pub story_drift_limit: f64,
+}
+
+fn default_p_delta_max_iters() -> usize {
+    20
+}
+
+fn default_p_delta_tol() -> f64 {
+    1e-5
+}
+
+fn default_story_drift_limit() -> f64 {
+    0.020
 }
 
 impl Default for FeaLoadOptions {
@@ -55,8 +85,53 @@ impl Default for FeaLoadOptions {
             self_weight_factor: 1.35,
             slab_pressure_kpa: 0.0,
             nodal_loads: Vec::new(),
+            p_delta: false,
+            p_delta_max_iters: 20,
+            p_delta_tol: 1e-5,
+            modal_modes: 0,
+            lateral_x_kn: 0.0,
+            story_drift_limit: 0.020,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PDeltaSummary {
+    pub iterations: usize,
+    pub converged: bool,
+    pub relative_delta: f64,
+    pub max_amplification_ratio: f64,
+    pub max_theta: f64,
+    pub asce7_status: String,
+    pub ec8_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModalMode {
+    pub mode: usize,
+    pub omega_rad_s: f64,
+    pub freq_hz: f64,
+    pub period_s: f64,
+    pub gamma_x: f64,
+    pub gamma_y: f64,
+    pub gamma_z: f64,
+    pub eff_mass_pct_x: f64,
+    pub eff_mass_pct_y: f64,
+    pub eff_mass_pct_z: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryDriftCheck {
+    pub story_index: usize,
+    pub z_bottom_m: f64,
+    pub z_top_m: f64,
+    pub height_m: f64,
+    pub drift_x_mm: f64,
+    pub drift_y_mm: f64,
+    pub drift_ratio: f64,
+    pub allowable_ratio: f64,
+    pub theta_p_delta: f64,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +216,12 @@ pub struct FeaReport {
     pub reactions: Vec<SupportReaction>,
     pub members: Vec<MemberFeaResult>,
     pub surfaces: Vec<SurfaceFeaResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_delta: Option<PDeltaSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<ModalMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub story_drifts: Vec<StoryDriftCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +232,7 @@ pub enum FeaError {
     MissingReference(String),
     NoFreeDofs,
     SingularSystem,
+    BucklingInstability { iteration: usize },
 }
 
 impl std::fmt::Display for FeaError {
@@ -172,6 +254,10 @@ impl std::fmt::Display for FeaError {
             Self::SingularSystem => write!(
                 f,
                 "global stiffness matrix is singular (unstable mechanism or insufficient supports)"
+            ),
+            Self::BucklingInstability { iteration } => write!(
+                f,
+                "global buckling instability detected during P-Delta iteration {iteration} (non-positive pivot in K + K_G)"
             ),
         }
     }
@@ -333,6 +419,8 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         e_pa: f64,
         nu: f64,
         t_m: f64,
+        area_m2: f64,
+        rho_kg_m3: f64,
         k_global: [[f64; 18]; 18],
     }
     let mut shell_tris: Vec<ShellTriCache> = Vec::new();
@@ -402,6 +490,8 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
                 e_pa,
                 nu,
                 t_m,
+                area_m2: area,
+                rho_kg_m3: mat.unit_mass_kg_m3,
                 k_global,
             });
             tri_count += 1;
@@ -541,13 +631,204 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         }
     }
 
+    // Optional equivalent lateral seismic/wind force in +X distributed proportionally to node elevation above base
+    if opts.lateral_x_kn.is_finite() && opts.lateral_x_kn.abs() > 1e-12 {
+        let min_z = saf
+            .point_connections
+            .iter()
+            .map(|n| n.z_m)
+            .fold(f64::INFINITY, f64::min);
+        let weights: Vec<f64> = saf
+            .point_connections
+            .iter()
+            .map(|n| (n.z_m - min_z).max(0.0))
+            .collect();
+        let sum_w: f64 = weights.iter().sum();
+        if sum_w > 1e-9 {
+            let total_n = opts.lateral_x_kn * 1_000.0;
+            for (ni, &w) in weights.iter().enumerate() {
+                if w > 0.0 {
+                    f_global[ni * 6] += total_n * (w / sum_w);
+                }
+            }
+        }
+    }
+
     let mut b_vec = vec![0.0_f64; nf];
     for (fi, &d) in free_to_dof.iter().enumerate() {
         b_vec[fi] = f_global[d];
     }
 
+    // Keep unfactored K_base when P-Delta or modal analysis is requested
+    let k_base = if opts.p_delta || opts.modal_modes > 0 {
+        Some(skyline.clone())
+    } else {
+        None
+    };
+
     skyline.factorize_ldlt()?;
-    let u_free = skyline.solve_ldlt(&b_vec);
+    let mut u_free = skyline.solve_ldlt(&b_vec);
+    let u_linear_norm = l2_norm(&u_free);
+
+    // Optional iterative P-Delta geometric stiffness loop: K_eff = K + K_G(N)
+    let mut p_delta_summary: Option<PDeltaSummary> = None;
+    if opts.p_delta
+        && let Some(ref k_orig) = k_base
+    {
+        let max_iters = opts.p_delta_max_iters.clamp(1, 200);
+        let tol = if opts.p_delta_tol.is_finite() && opts.p_delta_tol > 0.0 {
+            opts.p_delta_tol
+        } else {
+            1e-5
+        };
+        let mut u_prev = u_free.clone();
+        let mut iters_done = 0usize;
+        let mut converged = false;
+        let mut rel_delta = f64::INFINITY;
+        let mut u_tmp_global = vec![0.0_f64; total_dofs];
+
+        for iter in 1..=max_iters {
+            iters_done = iter;
+            u_tmp_global.fill(0.0);
+            for (fi, &d) in free_to_dof.iter().enumerate() {
+                u_tmp_global[d] = u_prev[fi];
+            }
+
+            let mut k_eff = k_orig.clone();
+            for e in &elems {
+                let dofs = element_dof_map(e.i_node, e.j_node);
+                let mut u_elem_g = [0.0_f64; 12];
+                for a in 0..12 {
+                    u_elem_g[a] = u_tmp_global[dofs[a]];
+                }
+                let u_elem_l = transform_vec_to_local(&u_elem_g, &e.rot);
+                // Average member axial force in Newtons (+tension / -compression)
+                let mut f0 = -e.f_eq_local[0];
+                let mut f6 = -e.f_eq_local[6];
+                for (c, &u_val) in u_elem_l.iter().enumerate() {
+                    f0 += e.k_local[0][c] * u_val;
+                    f6 += e.k_local[6][c] * u_val;
+                }
+                let n_force_n = 0.5 * (f6 - f0);
+                if n_force_n.abs() < 1e-6 {
+                    continue;
+                }
+                let kg_local = local_frame_geometric_stiffness_12x12(n_force_n, e.length_m);
+                let kg_global = transform_stiffness_to_global(&kg_local, &e.rot);
+                for a in 0..12 {
+                    let Some(fa) = dof_to_free[dofs[a]] else {
+                        continue;
+                    };
+                    for b in a..12 {
+                        let Some(fb) = dof_to_free[dofs[b]] else {
+                            continue;
+                        };
+                        let v = kg_global[a][b];
+                        if v != 0.0 {
+                            if fa <= fb {
+                                k_eff.add(fa, fb, v);
+                            } else {
+                                k_eff.add(fb, fa, v);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if k_eff.factorize_ldlt().is_err() {
+                return Err(FeaError::BucklingInstability { iteration: iter });
+            }
+            let u_next = k_eff.solve_ldlt(&b_vec);
+            let mut diff_sq = 0.0_f64;
+            for (&a, &b) in u_next.iter().zip(u_prev.iter()) {
+                let d = a - b;
+                diff_sq += d * d;
+            }
+            let next_norm = l2_norm(&u_next);
+            rel_delta = diff_sq.sqrt() / next_norm.max(1e-30);
+            u_prev = u_next;
+            if rel_delta < tol {
+                converged = true;
+                break;
+            }
+        }
+        let final_norm = l2_norm(&u_prev);
+        let amp = if u_linear_norm > 1e-18 {
+            final_norm / u_linear_norm
+        } else {
+            1.0
+        };
+        u_free = u_prev;
+        p_delta_summary = Some(PDeltaSummary {
+            iterations: iters_done,
+            converged,
+            relative_delta: rel_delta,
+            max_amplification_ratio: clean(amp),
+            max_theta: 0.0,
+            asce7_status: "PASS".into(),
+            ec8_status: "PASS".into(),
+        });
+    }
+
+    // Optional pure-Rust Subspace Iteration modal seismic analysis (K φ = ω² M φ)
+    let modes = if opts.modal_modes > 0
+        && let Some(ref k_orig) = k_base
+    {
+        let mut m_free = vec![0.0_f64; nf];
+        for e in &elems {
+            let m_elem = e.mat.unit_mass_kg_m3 * e.cs.area_m2 * e.length_m;
+            if m_elem <= 0.0 {
+                continue;
+            }
+            let m_trans = 0.5 * m_elem;
+            let m_rot = 1e-6 * m_elem * e.length_m * e.length_m;
+            for node in [e.i_node, e.j_node] {
+                let base = node * 6;
+                for c in 0..3 {
+                    if let Some(fi) = dof_to_free[base + c] {
+                        m_free[fi] += m_trans;
+                    }
+                    if let Some(fi) = dof_to_free[base + 3 + c] {
+                        m_free[fi] += m_rot;
+                    }
+                }
+            }
+        }
+        for tri in &shell_tris {
+            let m_elem = tri.rho_kg_m3 * tri.t_m * tri.area_m2;
+            if m_elem <= 0.0 {
+                continue;
+            }
+            let m_trans = m_elem / 3.0;
+            let m_rot = 1e-6 * m_elem * tri.area_m2;
+            for &node in &tri.nodes {
+                let base = node * 6;
+                for c in 0..3 {
+                    if let Some(fi) = dof_to_free[base + c] {
+                        m_free[fi] += m_trans;
+                    }
+                    if let Some(fi) = dof_to_free[base + 3 + c] {
+                        m_free[fi] += m_rot;
+                    }
+                }
+            }
+        }
+        for m in &mut m_free {
+            if *m < 1e-12 {
+                *m = 1e-12;
+            }
+        }
+        const MAX_MODAL_MODES: usize = 64;
+        solve_modal_subspace(
+            k_orig,
+            &skyline,
+            &m_free,
+            &free_to_dof,
+            opts.modal_modes.min(MAX_MODAL_MODES).min(nf),
+        )
+    } else {
+        Vec::new()
+    };
 
     let mut u_global = vec![0.0_f64; total_dofs];
     for (fi, &d) in free_to_dof.iter().enumerate() {
@@ -758,8 +1039,46 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         })
         .collect();
 
+    // Inter-story drift & ASCE 7 §12.8.7 / EC8 §4.4.2.2 P-Delta stability coefficient theta
+    let story_drifts = compute_story_drifts(
+        saf,
+        &u_global,
+        total_vertical_reaction_kn.abs(),
+        opts.lateral_x_kn.abs(),
+        opts.story_drift_limit,
+    );
+    if let Some(ref mut pd) = p_delta_summary {
+        let max_theta = story_drifts
+            .iter()
+            .map(|s| s.theta_p_delta)
+            .fold(0.0_f64, |acc, v| {
+                if acc.is_nan() || v.is_nan() {
+                    f64::NAN
+                } else {
+                    acc.max(v)
+                }
+            });
+        pd.max_theta = if max_theta.is_finite() {
+            clean(max_theta)
+        } else {
+            f64::NAN
+        };
+        let (asce7_status, ec8_status) = classify_p_delta_status(
+            pd.converged,
+            max_theta,
+            pd.max_amplification_ratio,
+            opts.lateral_x_kn.abs() <= 1e-9,
+        );
+        pd.asce7_status = asce7_status;
+        pd.ec8_status = ec8_status;
+    }
+
     Ok(FeaReport {
-        solver_kind: "skyline-ldlt-rcm".into(),
+        solver_kind: if opts.p_delta {
+            "skyline-ldlt-rcm+p-delta".into()
+        } else {
+            "skyline-ldlt-rcm".into()
+        },
         node_count: n_nodes,
         member_count: elems.len(),
         surface_count: surfaces.len(),
@@ -776,7 +1095,46 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         reactions,
         members,
         surfaces,
+        p_delta: p_delta_summary,
+        modes,
+        story_drifts,
     })
+}
+
+/// Classifies P-Delta stability under ASCE 7 §12.8.7 and Eurocode 8 §4.4.2.2,
+/// failing closed on non-convergence or non-finite metrics and applying distinct
+/// zero-lateral amplification thresholds (`1/(1-θ)`).
+fn classify_p_delta_status(
+    converged: bool,
+    max_theta: f64,
+    max_amp: f64,
+    zero_lateral: bool,
+) -> (String, String) {
+    if !converged {
+        let msg = "FAIL (P-Delta did not converge)".to_string();
+        return (msg.clone(), msg);
+    }
+    if !max_theta.is_finite() || !max_amp.is_finite() {
+        let msg = "FAIL (non-finite P-Delta stability metric)".to_string();
+        return (msg.clone(), msg);
+    }
+    let asce7 = if max_theta > 0.25 || (zero_lateral && max_amp > 1.3333) {
+        "UNSTABLE (θ > 0.25 or amp > 1.33× — redesign)".into()
+    } else if max_theta > 0.10 || (zero_lateral && max_amp > 1.1111) {
+        "AMPLIFY (0.10 < θ ≤ 0.25)".into()
+    } else {
+        "PASS (neglectable, θ ≤ 0.10)".into()
+    };
+    let ec8 = if max_theta > 0.30 || (zero_lateral && max_amp > 1.4286) {
+        "UNSTABLE (θ > 0.30 — not permitted)".into()
+    } else if max_theta > 0.20 || (zero_lateral && max_amp > 1.2500) {
+        "2ND-ORDER REQ (0.20 < θ ≤ 0.30)".into()
+    } else if max_theta > 0.10 || (zero_lateral && max_amp > 1.1111) {
+        "AMPLIFY 1/(1-θ) (0.10 < θ ≤ 0.20)".into()
+    } else {
+        "PASS (θ ≤ 0.10)".into()
+    };
+    (asce7, ec8)
 }
 
 /// Formats a `FeaReport` as a concise engineering Markdown summary.
@@ -852,6 +1210,63 @@ pub fn fea_report_to_markdown(rep: &FeaReport) -> String {
                 s.max_moment_kn_m_per_m,
                 s.max_membrane_shear_kn_per_m,
                 s.max_von_mises_mpa
+            );
+        }
+    }
+    if let Some(pd) = &rep.p_delta {
+        let _ = writeln!(
+            out,
+            "\n## Second-Order P-Delta Stability\n- **Converged**: `{}` in {} iterations (`rel Δ = {:.2e}`)\n- **Displacement Amplification**: `{:.4}×` | **Max Stability Coefficient** $\\theta$: `{:.4}`\n- **ASCE 7 §12.8.7**: `{}` | **Eurocode 8 §4.4.2.2**: `{}`",
+            pd.converged,
+            pd.iterations,
+            pd.relative_delta,
+            pd.max_amplification_ratio,
+            pd.max_theta,
+            pd.asce7_status,
+            pd.ec8_status
+        );
+    }
+    if !rep.modes.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Modal Seismic Analysis (Subspace Iteration)\n| Mode | ω (rad/s) | f (Hz) | T (s) | Γ_x | Γ_y | Γ_z | M_eff X (%) | M_eff Y (%) | M_eff Z (%) |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        );
+        for m in &rep.modes {
+            let _ = writeln!(
+                out,
+                "| {} | {:.2} | {:.3} | {:.4} | {:.2} | {:.2} | {:.2} | {:.1}% | {:.1}% | {:.1}% |",
+                m.mode,
+                m.omega_rad_s,
+                m.freq_hz,
+                m.period_s,
+                m.gamma_x,
+                m.gamma_y,
+                m.gamma_z,
+                m.eff_mass_pct_x,
+                m.eff_mass_pct_y,
+                m.eff_mass_pct_z
+            );
+        }
+    }
+    if !rep.story_drifts.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Inter-Story Drift & P-Delta Checks\n| Story | Z (m) | h (m) | Δx (mm) | Δy (mm) | Drift Ratio | Limit | θ | Status |\n|---:|---|---:|---:|---:|---:|---:|---:|---|"
+        );
+        for s in &rep.story_drifts {
+            let _ = writeln!(
+                out,
+                "| {} | {:.2}→{:.2} | {:.2} | {:.3} | {:.3} | {:.5} | {:.4} | {:.4} | {} |",
+                s.story_index,
+                s.z_bottom_m,
+                s.z_top_m,
+                s.height_m,
+                s.drift_x_mm,
+                s.drift_y_mm,
+                s.drift_ratio,
+                s.allowable_ratio,
+                s.theta_p_delta,
+                s.status
             );
         }
     }
@@ -1156,6 +1571,7 @@ fn rcm_node_ordering(n_nodes: usize, edges: &[(usize, usize)]) -> Vec<usize> {
 }
 
 /// Flat-array upper-triangle symmetric Skyline (active-column / profile) matrix with in-place `LDL^T`.
+#[derive(Clone)]
 struct SkylineMatrix {
     n: usize,
     col_heights: Vec<usize>,
@@ -1215,6 +1631,35 @@ impl SkylineMatrix {
         if let Some(pos) = self.idx(i, j) {
             self.values[pos] += v;
         }
+    }
+
+    #[inline]
+    fn diag(&self, j: usize) -> f64 {
+        self.values[self.diag_idx[j]]
+    }
+
+    /// Symmetric matrix-vector product `y = K * x` on an unfactored Skyline matrix.
+    fn mul_vec(&self, x: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0_f64; self.n];
+        for j in 0..self.n {
+            let dj = self.diag_idx[j];
+            let xj = x[j];
+            y[j] += self.values[dj] * xj;
+            let hj = self.col_heights[j];
+            if hj == 0 {
+                continue;
+            }
+            let first_j = j - hj;
+            let col_slice = &self.values[dj - hj..dj];
+            let mut sum_j = 0.0;
+            for (off, &a_ij) in col_slice.iter().enumerate() {
+                let i = first_j + off;
+                y[i] += a_ij * xj;
+                sum_j += a_ij * x[i];
+            }
+            y[j] += sum_j;
+        }
+        y
     }
 
     /// Classic `COLSOL` in-place `LDL^T` factorization with scale-relative pivot guard.
@@ -2077,6 +2522,408 @@ fn pick_stirrup_spacing(limit_mm: f64) -> u32 {
     75
 }
 
+/// Exact 12×12 local 3D Euler-Bernoulli frame geometric stiffness matrix `K_G(N, L)`.
+/// Sign convention: `N > 0` tension (stiffens), `N < 0` compression (softens).
+/// Right-hand rule: `rz = +dv/dx` (x-y plane), `ry = -dw/dx` (x-z plane, flipped `1/10` coupling).
+fn local_frame_geometric_stiffness_12x12(n_force_n: f64, l: f64) -> [[f64; 12]; 12] {
+    let mut kg = [[0.0_f64; 12]; 12];
+    let c1 = 6.0 / (5.0 * l);
+    let c2 = 0.1;
+    let c3 = 2.0 * l / 15.0;
+    let c4 = -l / 30.0;
+
+    // x-y bending plane: DOFs [v1=1, rz1=5, v2=7, rz2=11]
+    let xy = [
+        (1, 1, c1),
+        (7, 7, c1),
+        (1, 7, -c1),
+        (7, 1, -c1),
+        (1, 5, c2),
+        (5, 1, c2),
+        (1, 11, c2),
+        (11, 1, c2),
+        (7, 5, -c2),
+        (5, 7, -c2),
+        (7, 11, -c2),
+        (11, 7, -c2),
+        (5, 5, c3),
+        (11, 11, c3),
+        (5, 11, c4),
+        (11, 5, c4),
+    ];
+    for (r, c, v) in xy {
+        kg[r][c] = n_force_n * v;
+    }
+
+    // x-z bending plane: DOFs [w1=2, ry1=4, w2=8, ry2=10] (flipped c2 sign for ry = -dw/dx)
+    let xz = [
+        (2, 2, c1),
+        (8, 8, c1),
+        (2, 8, -c1),
+        (8, 2, -c1),
+        (2, 4, -c2),
+        (4, 2, -c2),
+        (2, 10, -c2),
+        (10, 2, -c2),
+        (8, 4, c2),
+        (4, 8, c2),
+        (8, 10, c2),
+        (10, 8, c2),
+        (4, 4, c3),
+        (10, 10, c3),
+        (4, 10, c4),
+        (10, 4, c4),
+    ];
+    for (r, c, v) in xz {
+        kg[r][c] = n_force_n * v;
+    }
+    kg
+}
+
+fn l2_norm(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// Pure-Rust cyclic Jacobi symmetric eigensolver for small dense `p x p` matrices.
+/// Returns sorted `(eigenvalues, eigenvectors_columns)` ascending.
+fn jacobi_symmetric_eigen(mut a: Vec<f64>, p: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let mut v = vec![0.0_f64; p * p];
+    for i in 0..p {
+        v[i * p + i] = 1.0;
+    }
+    for _sweep in 0..60 {
+        let mut max_off = 0.0_f64;
+        for r in 0..p {
+            for c in (r + 1)..p {
+                let a_rc = a[r * p + c];
+                if a_rc.abs() > max_off {
+                    max_off = a_rc.abs();
+                }
+                if a_rc.abs() < 1e-14 {
+                    continue;
+                }
+                let a_rr = a[r * p + r];
+                let a_cc = a[c * p + c];
+                let tau = (a_cc - a_rr) / (2.0 * a_rc);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let cos = 1.0 / (1.0 + t * t).sqrt();
+                let sin = t * cos;
+
+                a[r * p + r] = a_rr - t * a_rc;
+                a[c * p + c] = a_cc + t * a_rc;
+                a[r * p + c] = 0.0;
+                a[c * p + r] = 0.0;
+
+                for k in 0..p {
+                    if k != r && k != c {
+                        let a_kr = a[k * p + r];
+                        let a_kc = a[k * p + c];
+                        let nr = cos * a_kr - sin * a_kc;
+                        let nc = sin * a_kr + cos * a_kc;
+                        a[k * p + r] = nr;
+                        a[r * p + k] = nr;
+                        a[k * p + c] = nc;
+                        a[c * p + k] = nc;
+                    }
+                }
+                for k in 0..p {
+                    let v_kr = v[k * p + r];
+                    let v_kc = v[k * p + c];
+                    v[k * p + r] = cos * v_kr - sin * v_kc;
+                    v[k * p + c] = sin * v_kr + cos * v_kc;
+                }
+            }
+        }
+        if max_off < 1e-13 {
+            break;
+        }
+    }
+
+    let mut pairs: Vec<(f64, Vec<f64>)> = (0..p)
+        .map(|col| {
+            let ev = a[col * p + col];
+            let vec_col = (0..p).map(|row| v[row * p + col]).collect();
+            (ev, vec_col)
+        })
+        .collect();
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let vals = pairs.iter().map(|(e, _)| *e).collect();
+    let vecs = pairs.into_iter().map(|(_, col)| col).collect();
+    (vals, vecs)
+}
+
+/// Pure-Rust Subspace Iteration for the lowest `k_req` eigenmodes of `K φ = ω² M φ`.
+fn solve_modal_subspace(
+    k_base: &SkylineMatrix,
+    k_factored: &SkylineMatrix,
+    m_free: &[f64],
+    free_to_dof: &[usize],
+    k_req: usize,
+) -> Vec<ModalMode> {
+    let nf = m_free.len();
+    if nf == 0 || k_req == 0 {
+        return Vec::new();
+    }
+    let k = k_req.min(nf);
+    let p = (2 * k).max(k + 8).min(nf);
+
+    let mut x_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+    for axis in 0..3 {
+        if x_cols.len() >= p {
+            break;
+        }
+        let mut v = vec![0.0_f64; nf];
+        let mut has_any = false;
+        for (fi, &d) in free_to_dof.iter().enumerate() {
+            if d % 6 == axis {
+                v[fi] = 1.0;
+                has_any = true;
+            }
+        }
+        if has_any {
+            x_cols.push(v);
+        }
+    }
+    let mut dof_ratios: Vec<(usize, f64)> = (0..nf)
+        .map(|fi| {
+            let kd = k_base.diag(fi).abs().max(1e-12);
+            (fi, m_free[fi] / kd)
+        })
+        .collect();
+    dof_ratios.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut r_idx = 0usize;
+    while x_cols.len() < p && r_idx < dof_ratios.len() {
+        let mut v = vec![0.0_f64; nf];
+        let target = dof_ratios[r_idx].0;
+        v[target] = 1.0;
+        let secondary = (target + r_idx + 1) % nf;
+        v[secondary] += 0.137;
+        x_cols.push(v);
+        r_idx += 1;
+    }
+
+    let m_orthonormalize = |cols: &mut Vec<Vec<f64>>| {
+        let mut kept: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+        for mut col in cols.drain(..) {
+            for _ in 0..2 {
+                for prev in &kept {
+                    let dot: f64 = prev
+                        .iter()
+                        .zip(col.iter())
+                        .zip(m_free.iter())
+                        .map(|((&p_i, &c_i), &m_i)| p_i * m_i * c_i)
+                        .sum();
+                    for (c_i, &p_i) in col.iter_mut().zip(prev.iter()) {
+                        *c_i -= dot * p_i;
+                    }
+                }
+            }
+            let norm_sq: f64 = col
+                .iter()
+                .zip(m_free.iter())
+                .map(|(&c_i, &m_i)| c_i * m_i * c_i)
+                .sum();
+            if norm_sq.is_finite() && norm_sq > 1e-24 {
+                let inv = 1.0 / norm_sq.sqrt();
+                for c_i in &mut col {
+                    *c_i *= inv;
+                }
+                kept.push(col);
+            }
+        }
+        *cols = kept;
+    };
+
+    m_orthonormalize(&mut x_cols);
+    let p_eff = x_cols.len();
+    if p_eff == 0 {
+        return Vec::new();
+    }
+
+    let mut prev_lambdas = vec![0.0_f64; k.min(p_eff)];
+    let mut final_lambdas = vec![0.0_f64; p_eff];
+
+    for iter in 1..=50 {
+        let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(p_eff);
+        for xj in &x_cols {
+            let rhs: Vec<f64> = xj.iter().zip(m_free.iter()).map(|(&x, &m)| x * m).collect();
+            q_cols.push(k_factored.solve_ldlt(&rhs));
+        }
+
+        m_orthonormalize(&mut q_cols);
+        let q_len = q_cols.len();
+        if q_len == 0 {
+            break;
+        }
+
+        let kq_cols: Vec<Vec<f64>> = q_cols.iter().map(|q| k_base.mul_vec(q)).collect();
+        let mut k_r = vec![0.0_f64; q_len * q_len];
+        for i in 0..q_len {
+            for j in i..q_len {
+                let val: f64 = q_cols[i]
+                    .iter()
+                    .zip(kq_cols[j].iter())
+                    .map(|(&a, &b)| a * b)
+                    .sum();
+                k_r[i * q_len + j] = val;
+                k_r[j * q_len + i] = val;
+            }
+        }
+
+        let (lambdas, evecs) = jacobi_symmetric_eigen(k_r, q_len);
+
+        let mut next_x = Vec::with_capacity(q_len);
+        for v_col in &evecs {
+            let mut ritz = vec![0.0_f64; nf];
+            for (q_idx, &coeff) in v_col.iter().enumerate() {
+                for (row, &q_val) in q_cols[q_idx].iter().enumerate() {
+                    ritz[row] += coeff * q_val;
+                }
+            }
+            next_x.push(ritz);
+        }
+        x_cols = next_x;
+        final_lambdas = lambdas;
+
+        let check_k = k.min(final_lambdas.len());
+        let mut max_rel = 0.0_f64;
+        for i in 0..check_k {
+            let diff = (final_lambdas[i] - prev_lambdas[i]).abs();
+            let rel = diff / final_lambdas[i].abs().max(1e-30);
+            max_rel = max_rel.max(rel);
+            prev_lambdas[i] = final_lambdas[i];
+        }
+        if iter > 1 && max_rel < 1e-8 {
+            break;
+        }
+    }
+
+    let mut m_tot = [0.0_f64; 3];
+    for (fi, &d) in free_to_dof.iter().enumerate() {
+        let comp = d % 6;
+        if comp < 3 {
+            m_tot[comp] += m_free[fi];
+        }
+    }
+
+    let out_k = k.min(final_lambdas.len()).min(x_cols.len());
+    let mut modes = Vec::with_capacity(out_k);
+    for i in 0..out_k {
+        let lam = final_lambdas[i].max(0.0);
+        let omega = lam.sqrt();
+        let freq = omega / (2.0 * std::f64::consts::PI);
+        let period = if freq > 1e-9 { 1.0 / freq } else { 0.0 };
+        let phi = &x_cols[i];
+        let mut gamma = [0.0_f64; 3];
+        for (fi, &d) in free_to_dof.iter().enumerate() {
+            let comp = d % 6;
+            if comp < 3 {
+                gamma[comp] += phi[fi] * m_free[fi];
+            }
+        }
+        let pct = |c: usize| -> f64 {
+            if m_tot[c] > 1e-12 {
+                ((gamma[c] * gamma[c]) / m_tot[c] * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
+        modes.push(ModalMode {
+            mode: i + 1,
+            omega_rad_s: clean(omega),
+            freq_hz: clean(freq),
+            period_s: clean(period),
+            gamma_x: clean(gamma[0]),
+            gamma_y: clean(gamma[1]),
+            gamma_z: clean(gamma[2]),
+            eff_mass_pct_x: clean(pct(0)),
+            eff_mass_pct_y: clean(pct(1)),
+            eff_mass_pct_z: clean(pct(2)),
+        });
+    }
+    modes
+}
+
+fn compute_story_drifts(
+    saf: &SafModel,
+    u_global: &[f64],
+    total_gravity_kn: f64,
+    total_lateral_kn: f64,
+    allowable_ratio: f64,
+) -> Vec<StoryDriftCheck> {
+    let mut levels: Vec<(f64, Vec<usize>)> = Vec::new();
+    for (ni, n) in saf.point_connections.iter().enumerate() {
+        if let Some(entry) = levels.iter_mut().find(|(z, _)| (*z - n.z_m).abs() <= 0.05) {
+            entry.1.push(ni);
+        } else {
+            levels.push((n.z_m, vec![ni]));
+        }
+    }
+    if levels.len() < 2 {
+        return Vec::new();
+    }
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let avg_xy = |nodes: &[usize]| -> (f64, f64) {
+        let count = nodes.len().max(1) as f64;
+        let sx: f64 = nodes.iter().map(|&ni| u_global[ni * 6]).sum();
+        let sy: f64 = nodes.iter().map(|&ni| u_global[ni * 6 + 1]).sum();
+        (sx / count, sy / count)
+    };
+
+    let mut out = Vec::with_capacity(levels.len() - 1);
+    let n_stories = levels.len() - 1;
+    let limit = if allowable_ratio.is_finite() && allowable_ratio > 0.0 {
+        allowable_ratio
+    } else {
+        0.020
+    };
+    for s in 0..n_stories {
+        let (z_bot, ref bot_nodes) = levels[s];
+        let (z_top, ref top_nodes) = levels[s + 1];
+        let h = (z_top - z_bot).abs();
+        if h < 1e-4 {
+            continue;
+        }
+        let (xb, yb) = avg_xy(bot_nodes);
+        let (xt, yt) = avg_xy(top_nodes);
+        let dx = (xt - xb).abs();
+        let dy = (yt - yb).abs();
+        let drift_m = (dx * dx + dy * dy).sqrt();
+        let ratio = drift_m / h;
+        let frac_above = ((n_stories - s) as f64) / (n_stories as f64);
+        let p_story = total_gravity_kn * frac_above;
+        let v_story = total_lateral_kn * frac_above;
+        let theta = if v_story > 1e-6 {
+            (p_story * drift_m) / (v_story * h)
+        } else {
+            0.0
+        };
+        let status = if ratio <= limit && theta <= 0.25 {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        out.push(StoryDriftCheck {
+            story_index: s + 1,
+            z_bottom_m: clean(z_bot),
+            z_top_m: clean(z_top),
+            height_m: clean(h),
+            drift_x_mm: clean(dx * 1_000.0),
+            drift_y_mm: clean(dy * 1_000.0),
+            drift_ratio: (ratio * 100_000.0).round() / 100_000.0,
+            allowable_ratio: limit,
+            theta_p_delta: (theta * 10_000.0).round() / 10_000.0,
+            status: status.into(),
+        });
+    }
+    out
+}
+
 fn clean(v: f64) -> f64 {
     if !v.is_finite() || v.abs() < 1e-9 {
         0.0
@@ -2211,6 +3058,7 @@ mod tests {
                 force_kn: [0.0, 0.0, -p_kn],
                 moment_kn_m: [0.0, 0.0, 0.0],
             }],
+            ..FeaLoadOptions::default()
         };
         let rep = solve_saf_fea(&saf, &opts).expect("cantilever should solve");
         let e_pa = 33_000e6_f64;
@@ -2501,6 +3349,7 @@ mod tests {
             self_weight_factor: 0.0,
             slab_pressure_kpa: 10.0,
             nodal_loads: Vec::new(),
+            ..FeaLoadOptions::default()
         };
         let rep = solve_saf_fea(&saf, &opts).expect("Navier square plate solves via Skyline LDLT");
         assert_eq!(rep.solver_kind, "skyline-ldlt-rcm");
@@ -2669,5 +3518,254 @@ mod tests {
         let md = fea_report_to_markdown(&rep);
         assert!(md.contains("skyline-ldlt-rcm"));
         assert!(md.contains("Slab_L2"));
+    }
+
+    fn steel_discretized_beam(n_el: usize, length_m: f64, cantilever: bool) -> SafModel {
+        use crate::saf::{SafPointConnection, SafPointSupport};
+        let b = 0.1_f64;
+        let h = 0.2_f64;
+        let area = b * h;
+        let iz = b * h.powi(3) / 12.0; // strong axis (x-y plane)
+        let iy = h * b.powi(3) / 12.0; // weak axis (x-z plane)
+        let mat = SafMaterial {
+            id: "M1".into(),
+            name: "S355".into(),
+            mat_type: "Steel".into(),
+            subtype: None,
+            quality: "S355".into(),
+            unit_mass_kg_m3: 7850.0,
+            e_modulus_mpa: 200_000.0,
+            g_modulus_mpa: 76_923.076_9,
+            poisson: 0.3,
+            thermal_expansion_per_k: 1.2e-5,
+        };
+        let cs = SafCrossSection {
+            id: "CS1".into(),
+            name: "R100x200".into(),
+            material: "S355".into(),
+            section_type: "Parametric".into(),
+            shape: "Rectangle".into(),
+            parameters_mm: "100;200".into(),
+            area_m2: area,
+            iy_m4: iy,
+            iz_m4: iz,
+        };
+        let mut nodes = Vec::with_capacity(n_el + 1);
+        let dx = length_m / (n_el as f64);
+        for i in 0..=n_el {
+            nodes.push(SafPointConnection {
+                id: format!("N{i}"),
+                name: format!("N{i}"),
+                x_m: (i as f64) * dx,
+                y_m: 0.0,
+                z_m: 0.0,
+            });
+        }
+        let mut members = Vec::with_capacity(n_el);
+        for i in 0..n_el {
+            members.push(SafCurveMember {
+                id: format!("M{i}"),
+                name: format!("M{i}"),
+                member_type: "Beam".into(),
+                cross_section: "R100x200".into(),
+                nodes: vec![format!("N{i}"), format!("N{}", i + 1)],
+                segments: vec!["Line".into()],
+                begin_node: format!("N{i}"),
+                end_node: format!("N{}", i + 1),
+                length_m: dx,
+                geometrical_shape: "Line".into(),
+                lcs: "Y by vector".into(),
+                lcs_rotation_deg: 0.0,
+                lcs_vec_x: 0.0,
+                lcs_vec_y: 1.0,
+                lcs_vec_z: 0.0,
+                system_line: "Centre".into(),
+                layer: None,
+            });
+        }
+        let supports = if cantilever {
+            vec![SafPointSupport {
+                id: "S0".into(),
+                name: "S0".into(),
+                support_type: "Standard".into(),
+                boundary_condition: "Fixed".into(),
+                node: "N0".into(),
+                ux: "Rigid".into(),
+                uy: "Rigid".into(),
+                uz: "Rigid".into(),
+                fix: "Rigid".into(),
+                fiy: "Rigid".into(),
+                fiz: "Rigid".into(),
+            }]
+        } else {
+            vec![
+                SafPointSupport {
+                    id: "S0".into(),
+                    name: "S0".into(),
+                    support_type: "Standard".into(),
+                    boundary_condition: "Hinged".into(),
+                    node: "N0".into(),
+                    ux: "Rigid".into(),
+                    uy: "Rigid".into(),
+                    uz: "Rigid".into(),
+                    fix: "Rigid".into(),
+                    fiy: "Free".into(),
+                    fiz: "Free".into(),
+                },
+                SafPointSupport {
+                    id: "SN".into(),
+                    name: "SN".into(),
+                    support_type: "Standard".into(),
+                    boundary_condition: "Roller".into(),
+                    node: format!("N{n_el}"),
+                    ux: "Free".into(),
+                    uy: "Rigid".into(),
+                    uz: "Rigid".into(),
+                    fix: "Free".into(),
+                    fiy: "Free".into(),
+                    fiz: "Free".into(),
+                },
+            ]
+        };
+        SafModel {
+            schema_version: "2.1.0".into(),
+            units: "m".into(),
+            snap_tolerance_m: 0.01,
+            snapped_merges: 0,
+            materials: vec![mat],
+            cross_sections: vec![cs],
+            point_connections: nodes,
+            curve_members: members,
+            surface_members: Vec::new(),
+            point_supports: supports,
+            load_cases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn euler_cantilever_buckling_and_p_delta_amplification_matches_theory() {
+        let saf = steel_discretized_beam(4, 4.0, true);
+        let e = 200e9_f64;
+        let iy = 0.2 * 0.1_f64.powi(3) / 12.0; // weak axis x-z
+        let p_cr_kn = (std::f64::consts::PI.powi(2) * e * iy / (4.0 * 16.0)) / 1_000.0; // ~514.04 kN
+
+        // Linear tip deflection under 1 kN transverse load in Z
+        let lin_opts = FeaLoadOptions {
+            beam_udl_kn_m: 0.0,
+            self_weight_factor: 0.0,
+            nodal_loads: vec![NodalLoad {
+                node: "N4".into(),
+                force_kn: [0.0, 0.0, 1.0],
+                moment_kn_m: [0.0, 0.0, 0.0],
+            }],
+            ..FeaLoadOptions::default()
+        };
+        let lin = solve_saf_fea(&saf, &lin_opts).expect("linear cantilever solve");
+        let w0 = lin.displacements[4].uz_mm.abs();
+
+        // P-Delta at 0.5 * P_cr: theoretical amplification = 1 / (1 - 0.5) = 2.0
+        let pd_opts = FeaLoadOptions {
+            beam_udl_kn_m: 0.0,
+            self_weight_factor: 0.0,
+            p_delta: true,
+            nodal_loads: vec![NodalLoad {
+                node: "N4".into(),
+                force_kn: [-0.5 * p_cr_kn, 0.0, 1.0],
+                moment_kn_m: [0.0, 0.0, 0.0],
+            }],
+            ..FeaLoadOptions::default()
+        };
+        let pd = solve_saf_fea(&saf, &pd_opts).expect("P-Delta cantilever at 0.5 P_cr");
+        let w_pd = pd.displacements[4].uz_mm.abs();
+        let amp = w_pd / w0;
+        assert!(
+            (amp - 2.0).abs() / 2.0 < 0.02,
+            "expected ~2.0x P-Delta amplification at 0.5 P_cr, got {amp:.4}x"
+        );
+        assert!(pd.p_delta.as_ref().is_some_and(|s| s.converged));
+
+        // Exceeding Euler critical buckling load (1.05 * P_cr) must trigger BucklingInstability
+        let buckle_opts = FeaLoadOptions {
+            beam_udl_kn_m: 0.0,
+            self_weight_factor: 0.0,
+            p_delta: true,
+            nodal_loads: vec![NodalLoad {
+                node: "N4".into(),
+                force_kn: [-1.05 * p_cr_kn, 0.0, 1.0],
+                moment_kn_m: [0.0, 0.0, 0.0],
+            }],
+            ..FeaLoadOptions::default()
+        };
+        let err = solve_saf_fea(&saf, &buckle_opts).expect_err("must detect buckling > P_cr");
+        assert!(
+            matches!(err, FeaError::BucklingInstability { .. }),
+            "expected BucklingInstability, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn simply_supported_beam_modal_frequency_matches_closed_form_theory() {
+        let saf = steel_discretized_beam(8, 4.0, false);
+        let opts = FeaLoadOptions {
+            beam_udl_kn_m: 0.0,
+            self_weight_factor: 0.0,
+            modal_modes: 4,
+            ..FeaLoadOptions::default()
+        };
+        let rep = solve_saf_fea(&saf, &opts).expect("modal solve");
+        assert_eq!(rep.modes.len(), 4);
+
+        // Closed-form: f1_z = 14.30505 Hz (weak axis), f1_y = 28.61010 Hz (strong axis)
+        let f1 = rep.modes[0].freq_hz;
+        let f2 = rep.modes[1].freq_hz;
+        assert!(
+            (f1 - 14.305).abs() / 14.305 < 0.005,
+            "mode 1 expected ~14.305 Hz, got {f1:.4} Hz"
+        );
+        assert!(
+            (f2 - 28.610).abs() / 28.610 < 0.005,
+            "mode 2 expected ~28.610 Hz, got {f2:.4} Hz"
+        );
+        assert!(
+            rep.modes[0].eff_mass_pct_z > 80.0,
+            "mode 1 Z mass participation expected >80%, got {:.1}%",
+            rep.modes[0].eff_mass_pct_z
+        );
+    }
+
+    #[test]
+    fn p_delta_status_enforces_distinct_asce7_ec8_thresholds_and_nan_guards() {
+        // Non-converged fails both codes
+        let (a, e) = classify_p_delta_status(false, 0.01, 1.01, false);
+        assert!(a.starts_with("FAIL"));
+        assert!(e.starts_with("FAIL"));
+
+        // Non-finite metrics must never fall through to PASS
+        let (a_nan, e_nan) = classify_p_delta_status(true, f64::NAN, 1.0, false);
+        assert!(a_nan.starts_with("FAIL"));
+        assert!(e_nan.starts_with("FAIL"));
+        let (a_inf, e_inf) = classify_p_delta_status(true, 0.0, f64::INFINITY, true);
+        assert!(a_inf.starts_with("FAIL"));
+        assert!(e_inf.starts_with("FAIL"));
+
+        // Zero-lateral amp = 1.35: ASCE 7 UNSTABLE (>1.3333), EC8 2ND-ORDER REQ (1.25..=1.4286)
+        let (a_135, e_135) = classify_p_delta_status(true, 0.0, 1.35, true);
+        assert!(a_135.starts_with("UNSTABLE"), "ASCE7={a_135}");
+        assert!(e_135.starts_with("2ND-ORDER REQ"), "EC8={e_135}");
+
+        // Zero-lateral amp = 1.45: both UNSTABLE (>1.4286)
+        let (a_145, e_145) = classify_p_delta_status(true, 0.0, 1.45, true);
+        assert!(a_145.starts_with("UNSTABLE"), "ASCE7={a_145}");
+        assert!(e_145.starts_with("UNSTABLE"), "EC8={e_145}");
+
+        // Zero-lateral amp = 1.15: both AMPLIFY (>1.1111)
+        let (a_115, e_115) = classify_p_delta_status(true, 0.0, 1.15, true);
+        assert!(a_115.starts_with("AMPLIFY"), "ASCE7={a_115}");
+        assert!(e_115.starts_with("AMPLIFY"), "EC8={e_115}");
+
+        // Zero-lateral amp = 1.05: both PASS
+        let (a_ok, e_ok) = classify_p_delta_status(true, 0.05, 1.05, true);
+        assert!(a_ok.starts_with("PASS"), "ASCE7={a_ok}");
+        assert!(e_ok.starts_with("PASS"), "EC8={e_ok}");
     }
 }

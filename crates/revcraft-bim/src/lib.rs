@@ -5,6 +5,7 @@
 pub mod analysis;
 pub mod bbs;
 pub mod formula;
+pub mod mep_network;
 pub mod structural_code;
 
 use revcraft_geom::{
@@ -505,6 +506,305 @@ pub struct FamilyInstance {
     pub phase: String,
 }
 
+/// ISO 16739-1:2024 `IFCPROJECTEDCRS` + `IFCMAPCONVERSION` georeferencing definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MapConversion {
+    pub crs_name: String,
+    pub geodetic_datum: String,
+    pub vertical_datum: String,
+    pub map_projection: String,
+    pub map_zone: String,
+    pub eastings: f64,
+    pub northings: f64,
+    pub orthogonal_height: f64,
+    pub x_axis_abscissa: f64,
+    pub x_axis_ordinate: f64,
+    pub scale: f64,
+}
+
+impl Default for MapConversion {
+    fn default() -> Self {
+        Self {
+            crs_name: "EPSG:32618".into(),
+            geodetic_datum: "WGS84".into(),
+            vertical_datum: "NAVD88".into(),
+            map_projection: "UTM".into(),
+            map_zone: "18N".into(),
+            eastings: 0.0,
+            northings: 0.0,
+            orthogonal_height: 0.0,
+            x_axis_abscissa: 1.0,
+            x_axis_ordinate: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+/// `IfcAlignmentHorizontalSegmentTypeEnum` supported segment kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HorizontalSegmentKind {
+    Line,
+    CircularArc,
+    Clothoid,
+}
+
+impl HorizontalSegmentKind {
+    pub const fn step_enum(self) -> &'static str {
+        match self {
+            Self::Line => ".LINE.",
+            Self::CircularArc => ".CIRCULARARC.",
+            Self::Clothoid => ".CLOTHOID.",
+        }
+    }
+
+    pub fn parse_step(s: &str) -> Self {
+        match s.trim().trim_matches('.').to_ascii_uppercase().as_str() {
+            "CIRCULARARC" => Self::CircularArc,
+            "CLOTHOID" => Self::Clothoid,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// Single horizontal alignment segment (`IFCALIGNMENTHORIZONTALSEGMENT`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HorizontalAlignmentSegment {
+    pub start_point: Vec2,
+    pub start_direction_rad: f64,
+    /// Signed start radius (`+` CCW/left, `-` CW/right, `0.0` = straight/infinite).
+    pub start_radius_m: f64,
+    /// Signed end radius (`+` CCW/left, `-` CW/right, `0.0` = straight/infinite).
+    pub end_radius_m: f64,
+    pub length_m: f64,
+    pub kind: HorizontalSegmentKind,
+}
+
+/// `IfcAlignmentVerticalSegmentTypeEnum` supported segment kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerticalSegmentKind {
+    ConstantGradient,
+    ParabolicArc,
+}
+
+impl VerticalSegmentKind {
+    pub const fn step_enum(self) -> &'static str {
+        match self {
+            Self::ConstantGradient => ".CONSTANTGRADIENT.",
+            Self::ParabolicArc => ".PARABOLICARC.",
+        }
+    }
+
+    pub fn parse_step(s: &str) -> Self {
+        match s.trim().trim_matches('.').to_ascii_uppercase().as_str() {
+            "PARABOLICARC" => Self::ParabolicArc,
+            _ => Self::ConstantGradient,
+        }
+    }
+}
+
+/// Single vertical alignment segment (`IFCALIGNMENTVERTICALSEGMENT`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerticalAlignmentSegment {
+    pub start_dist_along_m: f64,
+    pub horizontal_length_m: f64,
+    pub start_height_m: f64,
+    pub start_gradient: f64,
+    pub end_gradient: f64,
+    pub radius_m: Option<f64>,
+    pub kind: VerticalSegmentKind,
+}
+
+/// ISO 16739-1:2024 `IFCALIGNMENT` with horizontal & vertical layouts and Fresnel clothoid evaluation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alignment {
+    pub id: ElementId,
+    pub name: String,
+    pub horizontal: Vec<HorizontalAlignmentSegment>,
+    pub vertical: Vec<VerticalAlignmentSegment>,
+}
+
+impl Alignment {
+    /// Evaluates station `s_m` along the alignment into `(3D position, 3D unit tangent)`.
+    pub fn evaluate_station(&self, s_m: f64) -> Option<(Vec3, Vec3)> {
+        if !s_m.is_finite() || s_m < 0.0 || self.horizontal.is_empty() {
+            return None;
+        }
+        let mut accum = 0.0_f64;
+        let mut h_eval = None;
+        for seg in &self.horizontal {
+            let seg_len = if seg.length_m.is_finite() {
+                seg.length_m.max(0.0)
+            } else {
+                0.0
+            };
+            if s_m <= accum + seg_len + 1e-9 || seg_len <= 0.0 {
+                let local_s = (s_m - accum).clamp(0.0, seg_len);
+                h_eval = Some(eval_horizontal_segment(seg, local_s));
+                break;
+            }
+            accum += seg_len;
+        }
+        let (x, y, theta) = h_eval.or_else(|| {
+            self.horizontal.last().map(|seg| {
+                let seg_len = if seg.length_m.is_finite() {
+                    seg.length_m.max(0.0)
+                } else {
+                    0.0
+                };
+                eval_horizontal_segment(seg, seg_len)
+            })
+        })?;
+
+        let (z, grade) = self.evaluate_vertical(s_m);
+        let inv_n = 1.0 / (1.0 + grade * grade).sqrt();
+        let tangent = Vec3::new(theta.cos() * inv_n, theta.sin() * inv_n, grade * inv_n);
+        Some((Vec3::new(x, y, z), tangent))
+    }
+
+    fn evaluate_vertical(&self, s_m: f64) -> (f64, f64) {
+        for seg in &self.vertical {
+            let hlen = if seg.horizontal_length_m.is_finite() {
+                seg.horizontal_length_m.max(0.0)
+            } else {
+                0.0
+            };
+            let end_s = seg.start_dist_along_m + hlen;
+            if s_m >= seg.start_dist_along_m - 1e-9 && s_m <= end_s + 1e-9 {
+                let ds = (s_m - seg.start_dist_along_m).clamp(0.0, hlen);
+                return match seg.kind {
+                    VerticalSegmentKind::ConstantGradient => (
+                        seg.start_height_m + seg.start_gradient * ds,
+                        seg.start_gradient,
+                    ),
+                    VerticalSegmentKind::ParabolicArc => {
+                        let l = hlen.max(1e-9);
+                        let dg = (seg.end_gradient - seg.start_gradient) / l;
+                        let z = seg.start_height_m + seg.start_gradient * ds + 0.5 * dg * ds * ds;
+                        let g = seg.start_gradient + dg * ds;
+                        (z, g)
+                    }
+                };
+            }
+        }
+        (0.0, 0.0)
+    }
+}
+
+/// Evaluates a horizontal alignment segment at local arc length `s` (`0 <= s <= length_m`),
+/// returning `(x, y, tangent_angle_rad)`.
+pub fn eval_horizontal_segment(seg: &HorizontalAlignmentSegment, s: f64) -> (f64, f64, f64) {
+    let x0 = seg.start_point.x;
+    let y0 = seg.start_point.y;
+    let th0 = seg.start_direction_rad;
+    let s = if s.is_finite() { s.max(0.0) } else { 0.0 };
+    match seg.kind {
+        HorizontalSegmentKind::Line => (x0 + s * th0.cos(), y0 + s * th0.sin(), th0),
+        HorizontalSegmentKind::CircularArc => {
+            let r = seg.start_radius_m;
+            if r.abs() < 1e-9 {
+                return (x0 + s * th0.cos(), y0 + s * th0.sin(), th0);
+            }
+            let dth = s / r;
+            let th = th0 + dth;
+            let dx = r * (th.sin() - th0.sin());
+            let dy = -r * (th.cos() - th0.cos());
+            (x0 + dx, y0 + dy, th)
+        }
+        HorizontalSegmentKind::Clothoid => {
+            let k0 = if seg.start_radius_m.abs() > 1e-9 {
+                1.0 / seg.start_radius_m
+            } else {
+                0.0
+            };
+            let k1 = if seg.end_radius_m.abs() > 1e-9 {
+                1.0 / seg.end_radius_m
+            } else {
+                0.0
+            };
+            let l = seg.length_m.max(1e-9);
+            let c = (k1 - k0) / l;
+            if c.abs() < 1e-12 {
+                // Degenerate clothoid: exact circular arc if k0 != 0, else straight line
+                if k0.abs() > 1e-12 {
+                    let r = 1.0 / k0;
+                    let th = th0 + k0 * s;
+                    let dx = r * (th.sin() - th0.sin());
+                    let dy = -r * (th.cos() - th0.cos());
+                    return (x0 + dx, y0 + dy, th);
+                }
+                return (x0 + s * th0.cos(), y0 + s * th0.sin(), th0);
+            }
+            // Composite 16-point Gauss-Legendre quadrature over [0, s] (exact to <1e-12 m at any spiral angle)
+            let dth_est = (k0 * s).abs() + 0.5 * (c * s * s).abs();
+            let n_sub = ((dth_est / 0.5).ceil() as usize).clamp(1, 64);
+            let h = s / (n_sub as f64);
+            let mut gx = x0;
+            let mut gy = y0;
+            for sub in 0..n_sub {
+                let a = (sub as f64) * h;
+                let mid = a + 0.5 * h;
+                let half = 0.5 * h;
+                for &(xi, wi) in &GAUSS_LEGENDRE_16 {
+                    let u = mid + half * xi;
+                    let th_u = th0 + k0 * u + 0.5 * c * u * u;
+                    let (su, cu) = th_u.sin_cos();
+                    gx += half * wi * cu;
+                    gy += half * wi * su;
+                }
+            }
+            let th = th0 + k0 * s + 0.5 * c * s * s;
+            (gx, gy, th)
+        }
+    }
+}
+
+/// 16-point Gauss–Legendre nodes and weights on `[-1, 1]` for exact Fresnel clothoid integration.
+const GAUSS_LEGENDRE_16: [(f64, f64); 16] = [
+    (-0.989_400_934_991_649_9, 0.027_152_459_411_754_095),
+    (-0.944_575_023_073_232_6, 0.062_253_523_938_647_894),
+    (-0.865_631_202_387_831_8, 0.095_158_511_682_492_78),
+    (-0.755_404_408_355_003_1, 0.124_628_971_255_533_87),
+    (-0.617_876_244_402_643_8, 0.149_595_988_816_576_73),
+    (-0.458_016_777_657_227_37, 0.169_156_519_395_002_54),
+    (-0.281_603_550_779_258_9, 0.182_603_415_044_923_59),
+    (-0.095_012_509_837_637_44, 0.189_450_610_455_068_5),
+    (0.095_012_509_837_637_44, 0.189_450_610_455_068_5),
+    (0.281_603_550_779_258_9, 0.182_603_415_044_923_59),
+    (0.458_016_777_657_227_37, 0.169_156_519_395_002_54),
+    (0.617_876_244_402_643_8, 0.149_595_988_816_576_73),
+    (0.755_404_408_355_003_1, 0.124_628_971_255_533_87),
+    (0.865_631_202_387_831_8, 0.095_158_511_682_492_78),
+    (0.944_575_023_073_232_6, 0.062_253_523_938_647_894),
+    (0.989_400_934_991_649_9, 0.027_152_459_411_754_095),
+];
+
+/// ISO 16739-1:2024 `IFCLINEARPLACEMENT` reference along an `Alignment`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearPlacement {
+    pub alignment_name: String,
+    pub distance_along_m: f64,
+    pub offset_lateral_m: f64,
+    pub offset_vertical_m: f64,
+    pub offset_longitudinal_m: f64,
+}
+
+/// ISO 16739-1:2024 14-slot `IFCREINFORCINGBAR` entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReinforcingBar {
+    pub id: ElementId,
+    pub name: String,
+    pub level: String,
+    pub tag: String,
+    pub steel_grade: String,
+    pub nominal_diameter_mm: f64,
+    pub cross_section_area_mm2: f64,
+    pub bar_length_mm: f64,
+    pub predefined_type: String,
+    pub bar_surface: String,
+    #[serde(default)]
+    pub linear_placement: Option<LinearPlacement>,
+}
+
 /// Named BIM View (`FloorPlan`, `Section`, `Elevation`, `ThreeD`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewDef {
@@ -551,6 +851,12 @@ pub struct BimModel {
     pub foundations: BTreeMap<String, Foundation>,
     pub ducts: BTreeMap<String, Duct>,
     pub pipes: BTreeMap<String, Pipe>,
+    #[serde(default)]
+    pub map_conversion: Option<MapConversion>,
+    #[serde(default)]
+    pub alignments: BTreeMap<String, Alignment>,
+    #[serde(default)]
+    pub rebars: BTreeMap<String, ReinforcingBar>,
     pub instances: BTreeMap<String, FamilyInstance>,
     pub views: BTreeMap<String, ViewDef>,
     pub sheets: BTreeMap<String, SheetDef>,
@@ -674,6 +980,9 @@ impl BimModel {
             foundations: BTreeMap::new(),
             ducts: BTreeMap::new(),
             pipes: BTreeMap::new(),
+            map_conversion: None,
+            alignments: BTreeMap::new(),
+            rebars: BTreeMap::new(),
             instances: BTreeMap::new(),
             views: BTreeMap::new(),
             sheets: BTreeMap::new(),
@@ -708,6 +1017,8 @@ impl BimModel {
             + self.ducts.len()
             + self.pipes.len()
             + self.instances.len()
+            + self.alignments.len()
+            + self.rebars.len()
     }
 
     /// Generates watertight 3D meshes keyed by `(element_name, Category, ElementId)`.

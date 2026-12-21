@@ -5,6 +5,7 @@ use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_csv, qto_to_markdown,
 };
 use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
+use revcraft_bim::mep_network::{analyze_model_mep, mep_report_to_markdown};
 use revcraft_bim::structural_code::{
     DesignCode, check_model_structural_codes, structural_report_to_markdown,
 };
@@ -33,6 +34,7 @@ fn main() -> ExitCode {
         "bbs" => cmd_bbs(&args[1..]),
         "design" => cmd_design(&args[1..]),
         "fea" => cmd_fea(&args[1..]),
+        "mep" => cmd_mep(&args[1..]),
         "saf" => cmd_saf(&args[1..]),
         "workset" => cmd_workset(&args[1..]),
         "rvt-inspect" => cmd_rvt_inspect(&args[1..]),
@@ -64,7 +66,8 @@ USAGE:
   revcraft qto <SCRIPT.rcp|.ifc> [--format md|csv|json] [--cci <FLOAT>]
   revcraft bbs <SCRIPT.rcp|.ifc> [--format md|csv|json] [--rounding ceil25|nearest25] [--strict-bs8666]
   revcraft design <SCRIPT.rcp|.ifc> [--code ec2|aci318|both] [--format md|json]
-  revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]
+  revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--p-delta] [--modes N] [--lateral-x-kn 0] [--drift-limit 0.02] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]
+  revcraft mep <SCRIPT.rcp|.ifc> [--reservoir-head-m 40] [--friction-pa-m 0.8] [--format md|json]
   revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--xlsx <FILE.xlsx>] [--out <DIR>]
   revcraft workset <claim|relinquish|status|sync|compact> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
   revcraft rvt-inspect <FILE.rvt|.rfa> [--json]
@@ -860,6 +863,10 @@ fn cmd_fea(args: &[String]) -> ExitCode {
     let mut udl_kn_m: f64 = 25.0;
     let mut slab_kpa: f64 = 0.0;
     let mut self_weight: f64 = 1.35;
+    let mut p_delta = false;
+    let mut modal_modes: usize = 0;
+    let mut lateral_x_kn: f64 = 0.0;
+    let mut drift_limit: f64 = 0.020;
     let mut snap_tol_mm: f64 = 25.0;
     let mut support = "fixed".to_string();
     let mut path: Option<PathBuf> = None;
@@ -908,12 +915,45 @@ fn cmd_fea(args: &[String]) -> ExitCode {
                 let Some(v) = args
                     .get(i)
                     .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
                 else {
                     eprintln!("invalid --self-weight value");
                     return ExitCode::from(2);
                 };
                 self_weight = v;
+            }
+            "--p-delta" => p_delta = true,
+            "--modes" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --modes value");
+                    return ExitCode::from(2);
+                };
+                modal_modes = v;
+            }
+            "--lateral-x-kn" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                else {
+                    eprintln!("invalid --lateral-x-kn value");
+                    return ExitCode::from(2);
+                };
+                lateral_x_kn = v;
+            }
+            "--drift-limit" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    eprintln!("invalid --drift-limit value");
+                    return ExitCode::from(2);
+                };
+                drift_limit = v;
             }
             "--snap-tol-mm" => {
                 i += 1;
@@ -950,7 +990,7 @@ fn cmd_fea(args: &[String]) -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]"
+            "usage: revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--p-delta] [--modes N] [--lateral-x-kn 0] [--drift-limit 0.02] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]"
         );
         return ExitCode::from(2);
     };
@@ -971,6 +1011,10 @@ fn cmd_fea(args: &[String]) -> ExitCode {
         beam_udl_kn_m: udl_kn_m,
         slab_pressure_kpa: slab_kpa,
         self_weight_factor: self_weight,
+        p_delta,
+        modal_modes,
+        lateral_x_kn,
+        story_drift_limit: drift_limit,
         ..FeaLoadOptions::default()
     };
     let rep = match solve_saf_fea(&saf_model, &opts) {
@@ -984,15 +1028,100 @@ fn cmd_fea(args: &[String]) -> ExitCode {
         "json" => println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()),
         _ => print!("{}", fea_report_to_markdown(&rep)),
     }
-    if rep
+    let has_code_fail = rep
         .members
         .iter()
         .any(|m| m.ec2_rebar.status == "FAIL" || m.aci318_rebar.status == "FAIL")
-    {
+        || rep.story_drifts.iter().any(|s| s.status == "FAIL")
+        || rep.p_delta.as_ref().is_some_and(|pd| !pd.converged);
+    if has_code_fail {
         ExitCode::from(3)
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn cmd_mep(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut reservoir_head_m: f64 = 40.0;
+    let mut friction_pa_m: f64 = 0.8;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    eprintln!("missing value for --format");
+                    return ExitCode::from(2);
+                };
+                let f_low = f.to_ascii_lowercase();
+                if !matches!(f_low.as_str(), "md" | "json") {
+                    eprintln!("invalid --format value '{f}': expected 'md' or 'json'");
+                    return ExitCode::from(2);
+                }
+                format = f_low;
+            }
+            "--reservoir-head-m" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                else {
+                    eprintln!("invalid --reservoir-head-m value");
+                    return ExitCode::from(2);
+                };
+                reservoir_head_m = v;
+            }
+            "--friction-pa-m" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    eprintln!("invalid --friction-pa-m value");
+                    return ExitCode::from(2);
+                };
+                friction_pa_m = v;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!(
+            "usage: revcraft mep <SCRIPT.rcp|.ifc> [--reservoir-head-m 40] [--friction-pa-m 0.8] [--format md|json]"
+        );
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let bundle = match analyze_model_mep(&model, reservoir_head_m, friction_pa_m) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("mep solve error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match format.as_str() {
+        "json" => println!(
+            "{}",
+            serde_json::to_string_pretty(&bundle).unwrap_or_default()
+        ),
+        _ => print!("{}", mep_report_to_markdown(&bundle)),
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_rvt_inspect(args: &[String]) -> ExitCode {

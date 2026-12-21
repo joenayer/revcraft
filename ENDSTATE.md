@@ -43,8 +43,14 @@ RevCraft is a pure-Rust, zero-bloat, AI-agent-native BIM engine targeting **110%
   - Clean-room binary `.rvt` `Global/ElemTable` (strict 12/28/40-byte strides + owner edges), `Formats/Latest` & `Global/PartitionTable` text-line extractors, `EPIS`-prefixed `Global/History` (MS-DTYP mixed-endian episode GUIDs + lossless `UniqueId` synthesis), `Partitions/*` `GStep` marker counting, RFC 1950 zlib + `total_in()` zip-bomb guard, and semantic stream-coverage grading.
   - 2 new repo-local domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (`fea-structural-solver`, `rvt-binary-forensics` — 23 total repo-local skills).
 
-## Wave 7 Targets
-- Nonlinear P-Delta second-order geometric stiffness (`K_G`) & modal eigenvalue analysis for seismic response spectrum design.
-- MEP hydraulic/airflow network Hardy-Cross / Todini-Pilati GGA pressure-drop & ASHRAE duct sizing solver.
-- Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer.
-- IFC4X3 `IfcReinforcingBar` / `IfcStructuralCurveMember` / `IfcAlignment` infrastructure round-trip & 4D/5D cost-schedule QTO.
+- **Wave 7 (v0.7.0)**:
+  - P-Delta second-order geometric stiffness $K_G(N, L)$, buckling instability detection, pure-Rust lumped-mass Subspace Iteration modal seismic analysis ($\omega_i, f_i, T_i, \Gamma_i, M_{\text{eff}}$), and ASCE 7 §12.8.7 / EC8 §4.4.2.2 inter-story drift & stability $\theta$ checks (`revcraft fea --p-delta --modes N --lateral-x-kn F`, MCP `inspect`, WASM `eval_fea_advanced_json`).
+  - Todini–Pilati Global Gradient Algorithm (GGA) pressurized pipe network hydraulics (3-regime Darcy–Weisbach, parabolic pumps, SPD Cholesky) and ASHRAE Handbook Ch. 21 equal-friction HVAC duct sizing (Altshul–Tsal, Huebscher $D_e$, velocity caps, critical index run, fan static pressure) (`revcraft mep`, MCP `inspect(mep=...)`, WASM `eval_mep_json`).
+  - ISO 16739-1:2024 `IFC4X3_ADD2` georeferencing (`IFCPROJECTEDCRS` + `IFCMAPCONVERSION`), horizontal/vertical alignments (`IFCALIGNMENT` + `IFCRELNESTS` + zero-length terminators + Fresnel clothoids), `IFCLINEARPLACEMENT`, and 14-slot `IFCREINFORCINGBAR` lossless round-trip.
+  - 3 new repo-local domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (`mep-network-hardy-cross`, `ifc43-alignment-infra`, `bim-4d5d-cost-schedule` — 26 total repo-local skills).
+
+## Wave 8 Targets
+- Building Energy Modeling (BEM) thermal load & daylighting solver (`bem-daylight-thermal`).
+- Room acoustics RT60 / ray-tracing reverberation & STI analysis (`acoustic-rt60-raytrace`).
+- Point-cloud scan-to-BIM RANSAC plane/cylinder extraction (`pointcloud-scan-to-bim`).
+- Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer and full 4D/5D `IfcTask`/`IfcCostItem` CPM schedule engine.

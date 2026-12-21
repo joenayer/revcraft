@@ -387,3 +387,30 @@ tier = "P1"
 status = "shipped"
 command = "rvt-inspect <file.rvt|.rfa>"
 test = "revcraft_formats::rvt_cfb::tests::rvt_decodes_elem_table_strides_zlib_formats_history_and_gsteps"
+
+[[feature]]
+id = "STRUCT-008"
+area = "Structure"
+name = "P-Delta Geometric Stiffness (K_G), Subspace-Iteration Modal Seismic Analysis & ASCE 7 / EC8 Inter-Story Drift Checks"
+tier = "P1"
+status = "shipped"
+command = "fea --p-delta --modes 6 --lateral-x-kn 120 --drift-limit 0.02 --format md|json"
+test = "revcraft_formats::fea::tests::euler_cantilever_buckling_and_p_delta_amplification_matches_theory"
+
+[[feature]]
+id = "MEP-003"
+area = "MEP"
+name = "Todini-Pilati GGA Pressurized Pipe Network Hydraulics (Darcy-Weisbach + Parabolic Pumps) & ASHRAE Ch. 21 Equal-Friction Duct Sizing"
+tier = "P1"
+status = "shipped"
+command = "mep --reservoir-head-m 40 --friction-pa-m 0.8 --format md|json"
+test = "revcraft_bim::mep_network::tests::gga_two_loop_eight_pipe_water_network_matches_verified_benchmark"
+
+[[feature]]
+id = "FMT-008"
+area = "Formats"
+name = "ISO 16739-1:2024 IFC4X3_ADD2 Georeferencing (IfcMapConversion), Alignments (Clothoid/Parabolic), IfcLinearPlacement & 14-Slot IfcReinforcingBar Round-Trip"
+tier = "P1"
+status = "shipped"
+command = "eval --out model.ifc | ifc-import <file.ifc>"
+test = "revcraft_formats::ifc::tests::ifc4x3_alignment_map_conversion_and_rebar_round_trip_with_fresnel_clothoid"

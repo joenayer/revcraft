@@ -7,6 +7,7 @@ use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_markdown,
 };
 use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
+use revcraft_bim::mep_network::{analyze_model_mep, mep_report_to_markdown};
 use revcraft_bim::structural_code::{
     DesignCode, check_model_structural_codes, structural_report_to_markdown,
 };
@@ -166,7 +167,11 @@ pub fn tools_schema() -> Value {
                     "saf": { "type": "string", "enum": ["md", "json"] },
                     "design": { "type": "string", "enum": ["ec2", "aci318", "both", "json"] },
                     "fea": { "type": "string", "enum": ["md", "json"] },
-                    "udl_kn_m": { "type": "number" }
+                    "udl_kn_m": { "type": "number" },
+                    "p_delta": { "type": "boolean" },
+                    "modes": { "type": "integer" },
+                    "lateral_x_kn": { "type": "number" },
+                    "mep": { "type": "string", "enum": ["md", "json"] }
                 }
             }
         },
@@ -330,9 +335,21 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
             }
             if let Some(fea_fmt) = args.get("fea").and_then(Value::as_str) {
                 let udl = args.get("udl_kn_m").and_then(Value::as_f64).unwrap_or(25.0);
+                let p_delta = args
+                    .get("p_delta")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let modal_modes = args.get("modes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let lateral_x_kn = args
+                    .get("lateral_x_kn")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 let saf_m = saf::extract_saf_model(session.model(), 0.025, "fixed");
                 let opts = FeaLoadOptions {
                     beam_udl_kn_m: udl,
+                    p_delta,
+                    modal_modes,
+                    lateral_x_kn,
                     ..FeaLoadOptions::default()
                 };
                 match solve_saf_fea(&saf_m, &opts) {
@@ -348,6 +365,24 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
                         return json!({
                             "isError": true,
                             "content": [{ "type": "text", "text": format!("fea error: {e}") }]
+                        });
+                    }
+                }
+            }
+            if let Some(mep_fmt) = args.get("mep").and_then(Value::as_str) {
+                match analyze_model_mep(session.model(), 40.0, 0.8) {
+                    Ok(bundle) => {
+                        let txt = if mep_fmt == "json" {
+                            serde_json::to_string_pretty(&bundle).unwrap_or_default()
+                        } else {
+                            mep_report_to_markdown(&bundle)
+                        };
+                        lines.push(txt);
+                    }
+                    Err(e) => {
+                        return json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("mep error: {e}") }]
                         });
                     }
                 }

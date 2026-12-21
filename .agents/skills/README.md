@@ -1,6 +1,6 @@
 # RevCraft Local BIM/IFC & Revit-Parity Skills
 
-Installed directly in the repository (23 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
+Installed directly in the repository (26 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
 All skills below are pure Markdown (zero executable scripts) and carry preserved MIT licenses under `licenses/`.
 
 ## RevCraft Workspace Overview Skill (1)
@@ -38,10 +38,13 @@ License: `licenses/IFC-Claude-Skill-Package-MIT.LICENSE`
 
 License: `licenses/Autodesk--mcp-MIT.LICENSE`
 
-## RevCraft-Native Domain Skills (5) — Waves 4 & 6
+## RevCraft-Native Domain Skills (8) — Waves 4, 6 & 7
 
 - `structural-fea-code-design` — Eurocode 2 (EN 1992-1-1) & ACI 318-19 ULS/SLS structural design checks + pure-Rust OOXML `.xlsx` SAF v2.1.0 writer
 - `arch-hlr-curtain-wall-detailing` — Parametric sloped glazing curtain wall topology, IBC 2024 / ADA 2010 multi-story stairs & railings, IFC4X3 mapping, and ISO 128 HLR linework
 - `distributed-crdt-git-sync` — $\delta$-CRDTs, Hybrid Logical Clocks, causal stability barrier tombstone GC, atomic `git update-ref` CAS, and multi-discipline BIM conflict semantics
-- `fea-structural-solver` — Direct-stiffness 3D frame + flat-shell (CST + Batoz DKT) FEA, SAF automatic intermediate node splitting, RCM + Bathe COLSOL skyline `LDL^T`, and analytical benchmarks (Navier plate, Euler-Bernoulli)
+- `fea-structural-solver` — Direct-stiffness 3D frame + flat-shell (CST + Batoz DKT) FEA, SAF automatic intermediate node splitting, RCM + Bathe COLSOL skyline `LDL^T`, P-Delta geometric stiffness & modal seismic analysis, and analytical benchmarks (Navier plate, Euler-Bernoulli, Euler buckling)
 - `rvt-binary-forensics` — Clean-room MS-CFB `.rvt`/`.rfa` inspection, 65,249-byte checksum-page stripping, bounded truncated-gzip & RFC 1950 zlib, 12/28/40-byte `ElemTable` strides, `Formats/Latest`, `Global/History` MS-DTYP GUIDs, `Partitions/*` `GStep` markers, and semantic stream-coverage grading
+- `mep-network-hardy-cross` — Pressurized pipe network hydraulics (EPANET 2.2 Todini–Pilati GGA, 3-regime Darcy–Weisbach, parabolic pumps, SPD Cholesky) and ASHRAE Handbook Ch. 21 equal-friction HVAC duct sizing (Altshul–Tsal, Huebscher $D_e$, velocity caps, critical index run)
+- `ifc43-alignment-infra` — ISO 16739-1:2024 (`IFC4X3_ADD2`) `IfcProjectedCRS` + `IfcMapConversion`, `IfcAlignment` + `IfcRelNests` + zero-length terminators, Fresnel clothoids, `IfcLinearPlacement`, and 14-slot `IfcReinforcingBar` round-trip
+- `bim-4d5d-cost-schedule` — 4D construction phasing & CPM scheduling (`IfcTask`/`IfcRelSequence`) linked to 5D CSI MasterFormat / UNIFORMAT II QTO, AACE Class 1–5 cost classes, and Earned Value Management (SPI/CPI/EAC)

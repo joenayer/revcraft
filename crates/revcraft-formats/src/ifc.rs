@@ -48,7 +48,7 @@ pub fn export_ifc4(model: &BimModel) -> String {
     );
     let _ = writeln!(
         out,
-        "FILE_NAME('{}.ifc','2026-12-21T00:00:00',('RevCraft'),('RevCraft Engine'),'RevCraft 0.1.0','RevCraft Pure-Rust BIM','');",
+        "FILE_NAME('{}.ifc','2026-12-21T00:00:00',('RevCraft'),('RevCraft Engine'),'RevCraft 0.7.0','RevCraft Pure-Rust BIM','');",
         step_str(&model.project_name)
     );
     let _ = writeln!(out, "FILE_SCHEMA(('IFC4X3_ADD2'));");
@@ -90,6 +90,32 @@ pub fn export_ifc4(model: &BimModel) -> String {
         out,
         "#{units}=IFCUNITASSIGNMENT((#{unit_len},#{unit_area},#{unit_vol}));"
     );
+
+    // ISO 16739-1:2024 Georeferencing: IFCPROJECTEDCRS (7 slots) + IFCMAPCONVERSION (8 slots)
+    if let Some(mc) = &model.map_conversion {
+        let crs_id = next_id();
+        let _ = writeln!(
+            out,
+            "#{crs_id}=IFCPROJECTEDCRS('{}','{}','{}','{}','{}','{}',#{unit_len});",
+            step_str(&mc.crs_name),
+            step_str(&format!("{} {}", mc.map_projection, mc.map_zone)),
+            step_str(&mc.geodetic_datum),
+            step_str(&mc.vertical_datum),
+            step_str(&mc.map_projection),
+            step_str(&mc.map_zone)
+        );
+        let map_id = next_id();
+        let _ = writeln!(
+            out,
+            "#{map_id}=IFCMAPCONVERSION(#{ctx},#{crs_id},{:.6},{:.6},{:.6},{:.8},{:.8},{:.8});",
+            mc.eastings,
+            mc.northings,
+            mc.orthogonal_height,
+            mc.x_axis_abscissa,
+            mc.x_axis_ordinate,
+            mc.scale
+        );
+    }
 
     let proj = next_id();
     let _ = writeln!(
@@ -617,6 +643,384 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .push(format!("#{rid}"));
     }
 
+    // ISO 16739-1:2024 Alignments (IFCALIGNMENT -> IFCRELNESTS -> HORIZONTAL/VERTICAL -> IFCALIGNMENTSEGMENT)
+    let mut alignment_basis_curves: BTreeMap<String, u64> = BTreeMap::new();
+    let mut alignment_ids: Vec<String> = Vec::new();
+    for align in model.alignments.values() {
+        let a_id = next_id();
+        let has_geom = !align.horizontal.is_empty();
+        let pds_id = if has_geom { Some(next_id()) } else { None };
+        let rep_ref = pds_id.map_or_else(|| "$".to_string(), |id| format!("#{id}"));
+        let _ = writeln!(
+            out,
+            "#{a_id}=IFCALIGNMENT('{}',#{owner},'{}',$,$,#{site_pl},{rep_ref},.NOTDEFINED.);",
+            ifc_guid(&format!("align:{}", align.name)),
+            step_str(&align.name)
+        );
+        alignment_ids.push(format!("#{a_id}"));
+
+        let mut layout_refs = Vec::new();
+        let mut curve_seg_refs = Vec::new();
+
+        if !align.horizontal.is_empty() {
+            let h_id = next_id();
+            let _ = writeln!(
+                out,
+                "#{h_id}=IFCALIGNMENTHORIZONTAL('{}',#{owner},'{}_H',$,$,$,$);",
+                ifc_guid(&format!("align_h:{}", align.name)),
+                step_str(&align.name)
+            );
+            layout_refs.push(format!("#{h_id}"));
+
+            let mut h_seg_ids = Vec::new();
+            let mut last_pt = Vec2::new(0.0, 0.0);
+            let mut last_dir = 0.0_f64;
+            for (idx, seg) in align.horizontal.iter().enumerate() {
+                let pt_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{pt_id}=IFCCARTESIANPOINT(({:.6},{:.6}));",
+                    seg.start_point.x, seg.start_point.y
+                );
+                let param_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{param_id}=IFCALIGNMENTHORIZONTALSEGMENT($,$,#{pt_id},{:.8},{:.6},{:.6},{:.6},$,{});",
+                    seg.start_direction_rad,
+                    seg.start_radius_m,
+                    seg.end_radius_m,
+                    seg.length_m,
+                    seg.kind.step_enum()
+                );
+                let seg_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{seg_id}=IFCALIGNMENTSEGMENT('{}',#{owner},'{}_H{}',$,$,$,$,#{param_id});",
+                    ifc_guid(&format!("align_hseg:{}:{idx}", align.name)),
+                    step_str(&align.name),
+                    idx + 1
+                );
+                h_seg_ids.push(format!("#{seg_id}"));
+
+                // Emit valid ISO 16739-1:2024 IfcCurve ParentCurve in local frame of Placement (#seg_ax_id)
+                let seg_len = if seg.length_m.is_finite() {
+                    seg.length_m.max(0.0)
+                } else {
+                    0.0
+                };
+                let dir_id = next_id();
+                let (sd, cd) = seg.start_direction_rad.sin_cos();
+                let _ = writeln!(out, "#{dir_id}=IFCDIRECTION(({cd:.8},{sd:.8}));");
+                let seg_ax_id = next_id();
+                let _ = writeln!(out, "#{seg_ax_id}=IFCAXIS2PLACEMENT2D(#{pt_id},#{dir_id});");
+                let emit_local_line = |out: &mut String, next_id: &mut dyn FnMut() -> u64| -> u64 {
+                    let loc_o = next_id();
+                    let _ = writeln!(out, "#{loc_o}=IFCCARTESIANPOINT((0.,0.));");
+                    let loc_x = next_id();
+                    let _ = writeln!(out, "#{loc_x}=IFCDIRECTION((1.,0.));");
+                    let vec_id = next_id();
+                    let _ = writeln!(out, "#{vec_id}=IFCVECTOR(#{loc_x},1.);");
+                    let line_id = next_id();
+                    let _ = writeln!(out, "#{line_id}=IFCLINE(#{loc_o},#{vec_id});");
+                    line_id
+                };
+                let emit_local_circle = |out: &mut String,
+                                         next_id: &mut dyn FnMut() -> u64,
+                                         r_signed: f64|
+                 -> (u64, f64) {
+                    let r_abs = r_signed.abs().max(1e-6);
+                    let ccw = r_signed >= 0.0;
+                    let ctr_id = next_id();
+                    let _ = writeln!(out, "#{ctr_id}=IFCCARTESIANPOINT((0.,{r_signed:.6}));");
+                    let ref_dir_id = next_id();
+                    let ry = if ccw { -1.0 } else { 1.0 };
+                    let _ = writeln!(out, "#{ref_dir_id}=IFCDIRECTION((0.,{ry:.1}));");
+                    let circ_ax_id = next_id();
+                    let _ = writeln!(
+                        out,
+                        "#{circ_ax_id}=IFCAXIS2PLACEMENT2D(#{ctr_id},#{ref_dir_id});"
+                    );
+                    let circ_id = next_id();
+                    let _ = writeln!(out, "#{circ_id}=IFCCIRCLE(#{circ_ax_id},{r_abs:.6});");
+                    let signed_len = if ccw { seg_len } else { -seg_len };
+                    (circ_id, signed_len)
+                };
+                let (parent_curve_id, seg_start_measure, seg_len_measure) = match seg.kind {
+                    revcraft_bim::HorizontalSegmentKind::Line => {
+                        (emit_local_line(&mut out, &mut next_id), 0.0, seg_len)
+                    }
+                    revcraft_bim::HorizontalSegmentKind::CircularArc => {
+                        if seg.start_radius_m.is_finite() && seg.start_radius_m.abs() >= 1e-9 {
+                            let (cid, slen) =
+                                emit_local_circle(&mut out, &mut next_id, seg.start_radius_m);
+                            (cid, 0.0, slen)
+                        } else {
+                            (emit_local_line(&mut out, &mut next_id), 0.0, seg_len)
+                        }
+                    }
+                    revcraft_bim::HorizontalSegmentKind::Clothoid => {
+                        let k0 =
+                            if seg.start_radius_m.is_finite() && seg.start_radius_m.abs() > 1e-9 {
+                                1.0 / seg.start_radius_m
+                            } else {
+                                0.0
+                            };
+                        let k1 = if seg.end_radius_m.is_finite() && seg.end_radius_m.abs() > 1e-9 {
+                            1.0 / seg.end_radius_m
+                        } else {
+                            0.0
+                        };
+                        let l_eff = seg_len.max(1e-6);
+                        let c_rate = (k1 - k0) / l_eff;
+                        if c_rate.abs() <= 1e-12 {
+                            if k0.abs() > 1e-12 {
+                                let (cid, slen) =
+                                    emit_local_circle(&mut out, &mut next_id, 1.0 / k0);
+                                (cid, 0.0, slen)
+                            } else {
+                                (emit_local_line(&mut out, &mut next_id), 0.0, seg_len)
+                            }
+                        } else {
+                            let clothoid_const = c_rate.signum() * (1.0 / c_rate.abs()).sqrt();
+                            let s0 = k0 * clothoid_const * clothoid_const.abs();
+                            let loc_o = next_id();
+                            let _ = writeln!(out, "#{loc_o}=IFCCARTESIANPOINT((0.,0.));");
+                            let loc_x = next_id();
+                            let _ = writeln!(out, "#{loc_x}=IFCDIRECTION((1.,0.));");
+                            let cl_ax_id = next_id();
+                            let _ = writeln!(
+                                out,
+                                "#{cl_ax_id}=IFCAXIS2PLACEMENT2D(#{loc_o},#{loc_x});"
+                            );
+                            let cl_id = next_id();
+                            let _ = writeln!(
+                                out,
+                                "#{cl_id}=IFCCLOTHOID(#{cl_ax_id},{clothoid_const:.6});"
+                            );
+                            (cl_id, s0, seg_len)
+                        }
+                    }
+                };
+                let cseg_id = next_id();
+                let trans = if idx + 1 == align.horizontal.len() {
+                    ".DISCONTINUOUS."
+                } else {
+                    ".CONTSAMEGRADIENT."
+                };
+                let _ = writeln!(
+                    out,
+                    "#{cseg_id}=IFCCURVESEGMENT({trans},#{seg_ax_id},IFCLENGTHMEASURE({seg_start_measure:.6}),IFCLENGTHMEASURE({seg_len_measure:.6}),#{parent_curve_id});"
+                );
+                curve_seg_refs.push(format!("#{cseg_id}"));
+                let (ex, ey, eth) = revcraft_bim::eval_horizontal_segment(seg, seg_len);
+                last_pt = Vec2::new(ex, ey);
+                last_dir = eth;
+            }
+            // Mandatory zero-length terminating horizontal segment per IFC4X3_ADD2
+            let term_pt = next_id();
+            let _ = writeln!(
+                out,
+                "#{term_pt}=IFCCARTESIANPOINT(({:.6},{:.6}));",
+                last_pt.x, last_pt.y
+            );
+            let term_param = next_id();
+            let _ = writeln!(
+                out,
+                "#{term_param}=IFCALIGNMENTHORIZONTALSEGMENT($,$,#{term_pt},{:.8},0.,0.,0.,$,.LINE.);",
+                last_dir
+            );
+            let term_seg = next_id();
+            let _ = writeln!(
+                out,
+                "#{term_seg}=IFCALIGNMENTSEGMENT('{}',#{owner},'{}_H_END',$,$,$,$,#{term_param});",
+                ifc_guid(&format!("align_hseg_end:{}", align.name)),
+                step_str(&align.name)
+            );
+            h_seg_ids.push(format!("#{term_seg}"));
+
+            let nest_h = next_id();
+            let _ = writeln!(
+                out,
+                "#{nest_h}=IFCRELNESTS('{}',#{owner},$,$,#{h_id},({}));",
+                ifc_guid(&format!("nest_h:{}", align.name)),
+                h_seg_ids.join(",")
+            );
+        }
+
+        if !align.vertical.is_empty() {
+            let v_id = next_id();
+            let _ = writeln!(
+                out,
+                "#{v_id}=IFCALIGNMENTVERTICAL('{}',#{owner},'{}_V',$,$,$,$);",
+                ifc_guid(&format!("align_v:{}", align.name)),
+                step_str(&align.name)
+            );
+            layout_refs.push(format!("#{v_id}"));
+
+            let mut v_seg_ids = Vec::new();
+            let mut end_dist = 0.0_f64;
+            let mut end_height = 0.0_f64;
+            let mut end_grad = 0.0_f64;
+            for (idx, seg) in align.vertical.iter().enumerate() {
+                let rad_str = seg
+                    .radius_m
+                    .map_or_else(|| "$".to_string(), |r| format!("{r:.6}"));
+                let param_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{param_id}=IFCALIGNMENTVERTICALSEGMENT($,$,{:.6},{:.6},{:.6},{:.8},{:.8},{rad_str},{});",
+                    seg.start_dist_along_m,
+                    seg.horizontal_length_m,
+                    seg.start_height_m,
+                    seg.start_gradient,
+                    seg.end_gradient,
+                    seg.kind.step_enum()
+                );
+                let seg_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{seg_id}=IFCALIGNMENTSEGMENT('{}',#{owner},'{}_V{}',$,$,$,$,#{param_id});",
+                    ifc_guid(&format!("align_vseg:{}:{idx}", align.name)),
+                    step_str(&align.name),
+                    idx + 1
+                );
+                v_seg_ids.push(format!("#{seg_id}"));
+                end_dist = seg.start_dist_along_m + seg.horizontal_length_m;
+                end_height = seg.start_height_m
+                    + 0.5 * (seg.start_gradient + seg.end_gradient) * seg.horizontal_length_m;
+                end_grad = seg.end_gradient;
+            }
+            // Mandatory zero-length terminating vertical segment per IFC4X3_ADD2
+            let term_param = next_id();
+            let _ = writeln!(
+                out,
+                "#{term_param}=IFCALIGNMENTVERTICALSEGMENT($,$,{:.6},0.,{:.6},{:.8},{:.8},$,.CONSTANTGRADIENT.);",
+                end_dist, end_height, end_grad, end_grad
+            );
+            let term_seg = next_id();
+            let _ = writeln!(
+                out,
+                "#{term_seg}=IFCALIGNMENTSEGMENT('{}',#{owner},'{}_V_END',$,$,$,$,#{term_param});",
+                ifc_guid(&format!("align_vseg_end:{}", align.name)),
+                step_str(&align.name)
+            );
+            v_seg_ids.push(format!("#{term_seg}"));
+
+            let nest_v = next_id();
+            let _ = writeln!(
+                out,
+                "#{nest_v}=IFCRELNESTS('{}',#{owner},$,$,#{v_id},({}));",
+                ifc_guid(&format!("nest_v:{}", align.name)),
+                v_seg_ids.join(",")
+            );
+        }
+
+        if !layout_refs.is_empty() {
+            let nest_a = next_id();
+            let _ = writeln!(
+                out,
+                "#{nest_a}=IFCRELNESTS('{}',#{owner},$,$,#{a_id},({}));",
+                ifc_guid(&format!("nest_a:{}", align.name)),
+                layout_refs.join(",")
+            );
+        }
+
+        if let Some(pds_id) = pds_id
+            && !curve_seg_refs.is_empty()
+        {
+            let basis_id = next_id();
+            let _ = writeln!(
+                out,
+                "#{basis_id}=IFCCOMPOSITECURVE(({}),.F.);",
+                curve_seg_refs.join(",")
+            );
+            let sr_id = next_id();
+            let _ = writeln!(
+                out,
+                "#{sr_id}=IFCSHAPEREPRESENTATION(#{ctx},'Axis','Curve2D',(#{basis_id}));"
+            );
+            let _ = writeln!(out, "#{pds_id}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{sr_id}));");
+            alignment_basis_curves.insert(align.name.clone(), basis_id);
+        }
+    }
+    if !alignment_ids.is_empty() {
+        let rel_a = next_id();
+        let _ = writeln!(
+            out,
+            "#{rel_a}=IFCRELCONTAINEDINSPATIALSTRUCTURE('{}',#{owner},$,$,({}),#{site});",
+            ifc_guid("contain:alignments"),
+            alignment_ids.join(",")
+        );
+    }
+
+    // ISO 16739-1:2024 14-slot IFCREINFORCINGBAR (+ optional IFCLINEARPLACEMENT)
+    for bar in model.rebars.values() {
+        let placement_ref = if let Some(lp) = &bar.linear_placement {
+            if let Some(&basis_id) = alignment_basis_curves.get(&lp.alignment_name) {
+                let pde_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{pde_id}=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({:.6}),{:.6},{:.6},{:.6},#{basis_id});",
+                    lp.distance_along_m,
+                    lp.offset_lateral_m,
+                    lp.offset_vertical_m,
+                    lp.offset_longitudinal_m
+                );
+                let ax_lin_id = next_id();
+                let _ = writeln!(out, "#{ax_lin_id}=IFCAXIS2PLACEMENTLINEAR(#{pde_id},$,$);");
+                let lin_pl_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{lin_pl_id}=IFCLINEARPLACEMENT(#{site_pl},#{ax_lin_id},$);"
+                );
+                format!("#{lin_pl_id}")
+            } else {
+                "$".to_string()
+            }
+        } else {
+            "$".to_string()
+        };
+
+        let bar_id = next_id();
+        let ptype_clean: String = bar
+            .predefined_type
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let ptype = if ptype_clean.is_empty() {
+            "MAIN"
+        } else {
+            ptype_clean.as_str()
+        };
+        let surf_clean: String = bar
+            .bar_surface
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let surf = if surf_clean.is_empty() {
+            "TEXTURED"
+        } else {
+            surf_clean.as_str()
+        };
+        let _ = writeln!(
+            out,
+            "#{bar_id}=IFCREINFORCINGBAR('{}',#{owner},'{}',$,$,{placement_ref},$,'{}','{}',{:.3},{:.3},{:.3},.{ptype}.,.{surf}.);",
+            ifc_guid(&format!("rebar:{}", bar.name)),
+            step_str(&bar.name),
+            step_str(&bar.tag),
+            step_str(&bar.steel_grade),
+            bar.nominal_diameter_mm,
+            bar.cross_section_area_mm2,
+            bar.bar_length_mm
+        );
+        storey_elements
+            .entry(bar.level.clone())
+            .or_default()
+            .push(format!("#{bar_id}"));
+    }
+
     // Spatial containment per storey
     for (lvl_name, elems) in storey_elements {
         if let Some(&(st, _)) = storey_ids.get(&lvl_name)
@@ -1095,6 +1499,367 @@ pub fn import_ifc4(step: &str) -> BimModel {
         }
     }
 
+    // 4. ISO 16739-1:2024 Georeferencing (IFCPROJECTEDCRS + IFCMAPCONVERSION)
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCMAPCONVERSION" {
+            let mut mc = revcraft_bim::MapConversion {
+                crs_name: String::new(),
+                geodetic_datum: String::new(),
+                vertical_datum: String::new(),
+                map_projection: String::new(),
+                map_zone: String::new(),
+                eastings: 0.0,
+                northings: 0.0,
+                orthogonal_height: 0.0,
+                x_axis_abscissa: 1.0,
+                x_axis_ordinate: 0.0,
+                scale: 1.0,
+            };
+            if let Some(crs_id) = ent.args.get(1).and_then(StepValue::as_ref)
+                && let Some(crs) = graph.entities.get(&crs_id)
+            {
+                if let Some(s) = crs.args.first().and_then(StepValue::as_str) {
+                    mc.crs_name = s.to_string();
+                }
+                if let Some(s) = crs.args.get(2).and_then(StepValue::as_str) {
+                    mc.geodetic_datum = s.to_string();
+                }
+                if let Some(s) = crs.args.get(3).and_then(StepValue::as_str) {
+                    mc.vertical_datum = s.to_string();
+                }
+                if let Some(s) = crs.args.get(4).and_then(StepValue::as_str) {
+                    mc.map_projection = s.to_string();
+                }
+                if let Some(s) = crs.args.get(5).and_then(StepValue::as_str) {
+                    mc.map_zone = s.to_string();
+                }
+            }
+            if let Some(v) = ent.args.get(2).and_then(StepValue::as_f64) {
+                mc.eastings = v;
+            }
+            if let Some(v) = ent.args.get(3).and_then(StepValue::as_f64) {
+                mc.northings = v;
+            }
+            if let Some(v) = ent.args.get(4).and_then(StepValue::as_f64) {
+                mc.orthogonal_height = v;
+            }
+            if let Some(v) = ent.args.get(5).and_then(StepValue::as_f64) {
+                mc.x_axis_abscissa = v;
+            }
+            if let Some(v) = ent.args.get(6).and_then(StepValue::as_f64) {
+                mc.x_axis_ordinate = v;
+            }
+            if let Some(v) = ent.args.get(7).and_then(StepValue::as_f64) {
+                mc.scale = v;
+            }
+            model.map_conversion = Some(mc);
+            break;
+        }
+    }
+
+    // 5. ISO 16739-1:2024 Alignments via IFCRELNESTS
+    let mut nested_children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for ent in graph.entities.values() {
+        if ent.type_name == "IFCRELNESTS"
+            && let Some(parent_id) = ent.args.get(4).and_then(StepValue::as_ref)
+            && let Some(list) = ent.args.get(5).and_then(StepValue::as_list)
+        {
+            let kids: Vec<u64> = list.iter().filter_map(StepValue::as_ref).collect();
+            nested_children.entry(parent_id).or_default().extend(kids);
+        }
+    }
+
+    let mut curve_to_align_name: BTreeMap<u64, String> = BTreeMap::new();
+    for ent in graph.entities.values() {
+        if ent.type_name != "IFCALIGNMENT" {
+            continue;
+        }
+        let align_name = ent
+            .args
+            .get(2)
+            .and_then(StepValue::as_str)
+            .unwrap_or("Alignment")
+            .to_string();
+        if let Some(pds_id) = ent.args.get(6).and_then(StepValue::as_ref)
+            && let Some(pds) = graph.entities.get(&pds_id)
+            && let Some(reps) = pds.args.get(2).and_then(StepValue::as_list)
+        {
+            for rep_val in reps {
+                if let Some(sr_id) = rep_val.as_ref()
+                    && let Some(sr) = graph.entities.get(&sr_id)
+                    && let Some(items) = sr.args.get(3).and_then(StepValue::as_list)
+                {
+                    for item_val in items {
+                        if let Some(curve_id) = item_val.as_ref() {
+                            curve_to_align_name.insert(curve_id, align_name.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (&eid, ent) in &graph.entities {
+        if ent.type_name != "IFCALIGNMENT" {
+            continue;
+        }
+        let name = ent
+            .args
+            .get(2)
+            .and_then(StepValue::as_str)
+            .unwrap_or("Alignment")
+            .to_string();
+        let mut horizontal = Vec::new();
+        let mut vertical = Vec::new();
+        if let Some(layouts) = nested_children.get(&eid) {
+            for &lid in layouts {
+                let Some(layout_ent) = graph.entities.get(&lid) else {
+                    continue;
+                };
+                let Some(seg_ids) = nested_children.get(&lid) else {
+                    continue;
+                };
+                for &sid in seg_ids {
+                    let Some(seg_ent) = graph.entities.get(&sid) else {
+                        continue;
+                    };
+                    let Some(param_id) = seg_ent.args.get(7).and_then(StepValue::as_ref) else {
+                        continue;
+                    };
+                    let Some(param_ent) = graph.entities.get(&param_id) else {
+                        continue;
+                    };
+                    if layout_ent.type_name == "IFCALIGNMENTHORIZONTAL"
+                        && param_ent.type_name == "IFCALIGNMENTHORIZONTALSEGMENT"
+                    {
+                        let len = param_ent
+                            .args
+                            .get(6)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        if len <= 1e-9 {
+                            continue; // Skip mandatory zero-length terminating segment
+                        }
+                        let mut start_pt = Vec2::new(0.0, 0.0);
+                        if let Some(pt_id) = param_ent.args.get(2).and_then(StepValue::as_ref)
+                            && let Some(pt_ent) = graph.entities.get(&pt_id)
+                            && let Some(coords) = pt_ent.args.first().and_then(StepValue::as_list)
+                        {
+                            start_pt = Vec2::new(
+                                coords.first().and_then(StepValue::as_f64).unwrap_or(0.0),
+                                coords.get(1).and_then(StepValue::as_f64).unwrap_or(0.0),
+                            );
+                        }
+                        let dir = param_ent
+                            .args
+                            .get(3)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        let r0 = param_ent
+                            .args
+                            .get(4)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        let r1 = param_ent
+                            .args
+                            .get(5)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        let kind = param_ent
+                            .args
+                            .get(8)
+                            .and_then(|v| match v {
+                                StepValue::Enum(e) => {
+                                    Some(revcraft_bim::HorizontalSegmentKind::parse_step(e))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(revcraft_bim::HorizontalSegmentKind::Line);
+                        horizontal.push(revcraft_bim::HorizontalAlignmentSegment {
+                            start_point: start_pt,
+                            start_direction_rad: dir,
+                            start_radius_m: r0,
+                            end_radius_m: r1,
+                            length_m: len,
+                            kind,
+                        });
+                    } else if layout_ent.type_name == "IFCALIGNMENTVERTICAL"
+                        && param_ent.type_name == "IFCALIGNMENTVERTICALSEGMENT"
+                    {
+                        let hlen = param_ent
+                            .args
+                            .get(3)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        if hlen <= 1e-9 {
+                            continue; // Skip mandatory zero-length terminating segment
+                        }
+                        let s_dist = param_ent
+                            .args
+                            .get(2)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        let s_ht = param_ent
+                            .args
+                            .get(4)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        let g0 = param_ent
+                            .args
+                            .get(5)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(0.0);
+                        let g1 = param_ent
+                            .args
+                            .get(6)
+                            .and_then(StepValue::as_f64)
+                            .unwrap_or(g0);
+                        let rad = param_ent.args.get(7).and_then(StepValue::as_f64);
+                        let kind = param_ent
+                            .args
+                            .get(8)
+                            .and_then(|v| match v {
+                                StepValue::Enum(e) => {
+                                    Some(revcraft_bim::VerticalSegmentKind::parse_step(e))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(revcraft_bim::VerticalSegmentKind::ConstantGradient);
+                        vertical.push(revcraft_bim::VerticalAlignmentSegment {
+                            start_dist_along_m: s_dist,
+                            horizontal_length_m: hlen,
+                            start_height_m: s_ht,
+                            start_gradient: g0,
+                            end_gradient: g1,
+                            radius_m: rad,
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+        let id = model.alloc_id();
+        model.alignments.insert(
+            name.clone(),
+            revcraft_bim::Alignment {
+                id,
+                name,
+                horizontal,
+                vertical,
+            },
+        );
+    }
+
+    // 6. ISO 16739-1:2024 14-slot IFCREINFORCINGBAR + IFCLINEARPLACEMENT
+    for (&eid, ent) in &graph.entities {
+        if ent.type_name != "IFCREINFORCINGBAR" {
+            continue;
+        }
+        let name = ent
+            .args
+            .get(2)
+            .and_then(StepValue::as_str)
+            .unwrap_or("Bar")
+            .to_string();
+        let level = elem_level
+            .get(&eid)
+            .cloned()
+            .unwrap_or_else(|| default_level.clone());
+        let tag = ent
+            .args
+            .get(7)
+            .and_then(StepValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let steel_grade = ent
+            .args
+            .get(8)
+            .and_then(StepValue::as_str)
+            .unwrap_or("B500B")
+            .to_string();
+        let nominal_diameter_mm = ent.args.get(9).and_then(StepValue::as_f64).unwrap_or(16.0);
+        let cross_section_area_mm2 = ent
+            .args
+            .get(10)
+            .and_then(StepValue::as_f64)
+            .unwrap_or(201.06);
+        let bar_length_mm = ent
+            .args
+            .get(11)
+            .and_then(StepValue::as_f64)
+            .unwrap_or(3000.0);
+        let predefined_type = ent
+            .args
+            .get(12)
+            .and_then(|v| match v {
+                StepValue::Enum(e) => Some(e.trim_matches('.').to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "MAIN".to_string());
+        let bar_surface = ent
+            .args
+            .get(13)
+            .and_then(|v| match v {
+                StepValue::Enum(e) => Some(e.trim_matches('.').to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "TEXTURED".to_string());
+
+        let linear_placement = ent
+            .args
+            .get(5)
+            .and_then(StepValue::as_ref)
+            .and_then(|pl_id| graph.entities.get(&pl_id))
+            .filter(|pl| pl.type_name == "IFCLINEARPLACEMENT")
+            .and_then(|pl| pl.args.get(1).and_then(StepValue::as_ref))
+            .and_then(|ax_id| graph.entities.get(&ax_id))
+            .and_then(|ax| ax.args.first().and_then(StepValue::as_ref))
+            .and_then(|pde_id| graph.entities.get(&pde_id))
+            .filter(|pde| pde.type_name == "IFCPOINTBYDISTANCEEXPRESSION")
+            .map(|pde| {
+                let dist = match pde.args.first() {
+                    Some(StepValue::Typed(_, inner)) => inner.as_f64().unwrap_or(0.0),
+                    Some(other) => other.as_f64().unwrap_or(0.0),
+                    None => 0.0,
+                };
+                let lat = pde.args.get(1).and_then(StepValue::as_f64).unwrap_or(0.0);
+                let vert = pde.args.get(2).and_then(StepValue::as_f64).unwrap_or(0.0);
+                let long = pde.args.get(3).and_then(StepValue::as_f64).unwrap_or(0.0);
+                let align_name = pde
+                    .args
+                    .get(4)
+                    .and_then(StepValue::as_ref)
+                    .and_then(|cid| curve_to_align_name.get(&cid))
+                    .cloned()
+                    .unwrap_or_default();
+                revcraft_bim::LinearPlacement {
+                    alignment_name: align_name,
+                    distance_along_m: dist,
+                    offset_lateral_m: lat,
+                    offset_vertical_m: vert,
+                    offset_longitudinal_m: long,
+                }
+            });
+
+        let id = model.alloc_id();
+        model.rebars.insert(
+            name.clone(),
+            revcraft_bim::ReinforcingBar {
+                id,
+                name,
+                level,
+                tag,
+                steel_grade,
+                nominal_diameter_mm,
+                cross_section_area_mm2,
+                bar_length_mm,
+                predefined_type,
+                bar_surface,
+                linear_placement,
+            },
+        );
+    }
+
     model
 }
 
@@ -1144,4 +1909,263 @@ fn parse_kv_f64(desc: &str, prefix: &str) -> Option<f64> {
     let start = desc.find(prefix)? + prefix.len();
     let end = desc[start..].find(';').map_or(desc.len(), |i| start + i);
     desc[start..end].parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revcraft_bim::{
+        Alignment, HorizontalAlignmentSegment, HorizontalSegmentKind, LinearPlacement,
+        MapConversion, ReinforcingBar, VerticalAlignmentSegment, VerticalSegmentKind,
+    };
+
+    #[test]
+    fn ifc4x3_alignment_map_conversion_and_rebar_round_trip_with_fresnel_clothoid() {
+        let mut model = BimModel::new("Highway Viaduct 4X3");
+        let l1_id = model.alloc_id();
+        model.levels.insert(
+            "L1".into(),
+            Level {
+                id: l1_id,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        model.map_conversion = Some(MapConversion {
+            crs_name: "EPSG:32618".into(),
+            geodetic_datum: "WGS84".into(),
+            vertical_datum: "NAVD88".into(),
+            map_projection: "UTM".into(),
+            map_zone: "18N".into(),
+            eastings: 583_960.25,
+            northings: 4_507_523.75,
+            orthogonal_height: 12.5,
+            x_axis_abscissa: 0.999_847_7,
+            x_axis_ordinate: 0.017_452_4,
+            scale: 0.999_6,
+        });
+
+        let align_id = model.alloc_id();
+        model.alignments.insert(
+            "Centerline_A".into(),
+            Alignment {
+                id: align_id,
+                name: "Centerline_A".into(),
+                horizontal: vec![
+                    HorizontalAlignmentSegment {
+                        start_point: Vec2::new(0.0, 0.0),
+                        start_direction_rad: 0.0,
+                        start_radius_m: 0.0,
+                        end_radius_m: 0.0,
+                        length_m: 100.0,
+                        kind: HorizontalSegmentKind::Line,
+                    },
+                    HorizontalAlignmentSegment {
+                        start_point: Vec2::new(100.0, 0.0),
+                        start_direction_rad: 0.0,
+                        start_radius_m: 0.0,
+                        end_radius_m: 200.0,
+                        length_m: 60.0,
+                        kind: HorizontalSegmentKind::Clothoid,
+                    },
+                ],
+                vertical: vec![
+                    VerticalAlignmentSegment {
+                        start_dist_along_m: 0.0,
+                        horizontal_length_m: 100.0,
+                        start_height_m: 10.0,
+                        start_gradient: 0.02,
+                        end_gradient: 0.02,
+                        radius_m: None,
+                        kind: VerticalSegmentKind::ConstantGradient,
+                    },
+                    VerticalAlignmentSegment {
+                        start_dist_along_m: 100.0,
+                        horizontal_length_m: 60.0,
+                        start_height_m: 12.0,
+                        start_gradient: 0.02,
+                        end_gradient: -0.01,
+                        radius_m: Some(-2000.0),
+                        kind: VerticalSegmentKind::ParabolicArc,
+                    },
+                ],
+            },
+        );
+
+        let bar_id = model.alloc_id();
+        model.rebars.insert(
+            "Pier1_Main_T25".into(),
+            ReinforcingBar {
+                id: bar_id,
+                name: "Pier1_Main_T25".into(),
+                level: "L1".into(),
+                tag: "RB-01".into(),
+                steel_grade: "B500B".into(),
+                nominal_diameter_mm: 25.0,
+                cross_section_area_mm2: 490.874,
+                bar_length_mm: 6000.0,
+                predefined_type: "MAIN".into(),
+                bar_surface: "TEXTURED".into(),
+                linear_placement: Some(LinearPlacement {
+                    alignment_name: "Centerline_A".into(),
+                    distance_along_m: 130.0,
+                    offset_lateral_m: 1.25,
+                    offset_vertical_m: -0.45,
+                    offset_longitudinal_m: 0.0,
+                }),
+            },
+        );
+
+        let step = export_ifc4(&model);
+        assert!(step.contains("FILE_SCHEMA(('IFC4X3_ADD2'));"));
+        assert!(step.contains("IFCPROJECTEDCRS("));
+        assert!(step.contains("IFCMAPCONVERSION("));
+        assert!(step.contains("IFCALIGNMENT("));
+        assert!(step.contains("IFCALIGNMENTHORIZONTALSEGMENT("));
+        assert!(step.contains(".CLOTHOID."));
+        assert!(step.contains("IFCALIGNMENTVERTICALSEGMENT("));
+        assert!(step.contains(".PARABOLICARC."));
+        assert!(step.contains("IFCLINEARPLACEMENT("));
+        assert!(step.contains("IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(130.000000)"));
+        assert!(step.contains("IFCREINFORCINGBAR("));
+
+        let imported = import_ifc4(&step);
+        let mc = imported
+            .map_conversion
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("MapConversion must round-trip"));
+        assert_eq!(mc.crs_name, "EPSG:32618");
+        assert!((mc.eastings - 583_960.25).abs() < 1e-3);
+        assert!((mc.northings - 4_507_523.75).abs() < 1e-3);
+
+        let al = imported
+            .alignments
+            .get("Centerline_A")
+            .unwrap_or_else(|| unreachable!("Alignment must round-trip"));
+        assert_eq!(al.horizontal.len(), 2);
+        assert_eq!(al.horizontal[1].kind, HorizontalSegmentKind::Clothoid);
+        assert_eq!(al.vertical.len(), 2);
+        assert_eq!(al.vertical[1].kind, VerticalSegmentKind::ParabolicArc);
+
+        // Verify clothoid Fresnel evaluation at end of s=60m spiral (R=200m, L=60m -> theta = L/(2R) = 0.15 rad)
+        let (pos, tan) = al
+            .evaluate_station(160.0)
+            .unwrap_or_else(|| unreachable!("station 160m must evaluate"));
+        // Exact clothoid: x ≈ L*(1 - theta^2/10) = 60*(1 - 0.00225) = 59.865 -> X ≈ 159.865
+        // y ≈ L*(theta/3) = 60*0.05 = 3.00 -> Y ≈ 2.997
+        assert!((pos.x - 159.865).abs() < 0.05, "X={}", pos.x);
+        assert!((pos.y - 2.997).abs() < 0.05, "Y={}", pos.y);
+        // Parabolic vertical at s=160 (ds=60): z = 12 + 0.02*60 + 0.5*(-0.03/60)*3600 = 12.30 m
+        assert!((pos.z - 12.30).abs() < 1e-3, "Z={}", pos.z);
+        assert!((tan.x * tan.x + tan.y * tan.y + tan.z * tan.z - 1.0).abs() < 1e-9);
+
+        let bar = imported
+            .rebars
+            .get("Pier1_Main_T25")
+            .unwrap_or_else(|| unreachable!("IFCREINFORCINGBAR must round-trip"));
+        assert_eq!(bar.tag, "RB-01");
+        assert_eq!(bar.steel_grade, "B500B");
+        assert!((bar.nominal_diameter_mm - 25.0).abs() < 1e-3);
+        assert_eq!(bar.predefined_type, "MAIN");
+        assert_eq!(bar.bar_surface, "TEXTURED");
+        let lp = bar
+            .linear_placement
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("IFCLINEARPLACEMENT must round-trip"));
+        assert_eq!(lp.alignment_name, "Centerline_A");
+        assert!((lp.distance_along_m - 130.0).abs() < 1e-4);
+        assert!((lp.offset_lateral_m - 1.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ifc4x3_curve_segments_use_local_parent_curves_signed_arcs_and_empty_horizontal_guard() {
+        use revcraft_bim::{
+            Alignment, HorizontalAlignmentSegment, HorizontalSegmentKind, VerticalAlignmentSegment,
+            VerticalSegmentKind,
+        };
+        use revcraft_geom::Vec2;
+
+        let mut model = BimModel::new("LocalCurveTest");
+        let mixed_id = model.alloc_id();
+        model.alignments.insert(
+            "Mixed_Curves".into(),
+            Alignment {
+                id: mixed_id,
+                name: "Mixed_Curves".into(),
+                horizontal: vec![
+                    // CW circular arc (R = -150 m, L = 40 m -> local center (0, -150), RefDir (0, 1), SegmentLength -40)
+                    HorizontalAlignmentSegment {
+                        start_point: Vec2::new(10.0, 20.0),
+                        start_direction_rad: 0.25,
+                        start_radius_m: -150.0,
+                        end_radius_m: -150.0,
+                        length_m: 40.0,
+                        kind: HorizontalSegmentKind::CircularArc,
+                    },
+                    // Exit clothoid with non-zero k0 = 1/200, k1 = 0, L = 50 -> c_rate = -1e-4, A = -100, s0 = -50
+                    HorizontalAlignmentSegment {
+                        start_point: Vec2::new(50.0, 20.0),
+                        start_direction_rad: 0.0,
+                        start_radius_m: 200.0,
+                        end_radius_m: 0.0,
+                        length_m: 50.0,
+                        kind: HorizontalSegmentKind::Clothoid,
+                    },
+                    // Degenerate clothoid (k0 == k1 == 1/300 -> must emit IFCCIRCLE, not bogus IFCCLOTHOID)
+                    HorizontalAlignmentSegment {
+                        start_point: Vec2::new(100.0, 20.0),
+                        start_direction_rad: 0.0,
+                        start_radius_m: 300.0,
+                        end_radius_m: 300.0,
+                        length_m: 30.0,
+                        kind: HorizontalSegmentKind::Clothoid,
+                    },
+                ],
+                vertical: vec![],
+            },
+        );
+        // Empty-horizontal (vertical-only) alignment must emit $ Representation and zero IFCCOMPOSITECURVE for it
+        let vert_id = model.alloc_id();
+        model.alignments.insert(
+            "Vertical_Only".into(),
+            Alignment {
+                id: vert_id,
+                name: "Vertical_Only".into(),
+                horizontal: vec![],
+                vertical: vec![VerticalAlignmentSegment {
+                    start_dist_along_m: 0.0,
+                    horizontal_length_m: 50.0,
+                    start_height_m: 5.0,
+                    start_gradient: 0.01,
+                    end_gradient: 0.01,
+                    radius_m: None,
+                    kind: VerticalSegmentKind::ConstantGradient,
+                }],
+            },
+        );
+
+        let step = export_ifc4(&model);
+        // CW circular arc: local center (0., -150.000000), RefDir (0., 1.0), signed SegmentLength -40.000000
+        assert!(step.contains("IFCCARTESIANPOINT((0.,-150.000000));"));
+        assert!(step.contains("IFCDIRECTION((0.,1.0));"));
+        assert!(step.contains("IFCLENGTHMEASURE(-40.000000)"));
+        // Exit clothoid with k0 = 1/200, k1 = 0, L = 50 -> A = -100, s0 = -50.000000
+        assert!(step.contains("IFCCLOTHOID(#"));
+        assert!(step.contains(",-100.000000);"));
+        assert!(step.contains("IFCLENGTHMEASURE(-50.000000),IFCLENGTHMEASURE(50.000000)"));
+        // Degenerate constant-curvature clothoid emits IFCCIRCLE at local center (0., 300.000000)
+        assert!(step.contains("IFCCARTESIANPOINT((0.,300.000000));"));
+        assert!(step.contains("IFCDIRECTION((0.,-1.0));"));
+        // Vertical_Only alignment has $ for Representation (no dangling pds_id)
+        let v_only_line = step
+            .lines()
+            .find(|l| l.contains("IFCALIGNMENT(") && l.contains("'Vertical_Only'"))
+            .unwrap_or("");
+        assert!(
+            v_only_line.ends_with(",$,.NOTDEFINED.);"),
+            "Vertical_Only must have $ Representation, got: {v_only_line}"
+        );
+        // Only 1 IFCCOMPOSITECURVE emitted (for Mixed_Curves, not Vertical_Only)
+        assert_eq!(step.matches("IFCCOMPOSITECURVE(").count(), 1);
+    }
 }

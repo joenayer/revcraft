@@ -3,6 +3,7 @@
 
 use revcraft_bim::analysis::{check_building_code, code_report_to_sarif, compute_qto};
 use revcraft_bim::bbs::{RoundingMode, generate_bbs_for_model};
+use revcraft_bim::mep_network::analyze_model_mep;
 use revcraft_bim::structural_code::{DesignCode, check_model_structural_codes};
 use revcraft_engine::Session;
 use revcraft_formats::fea::{FeaLoadOptions, solve_saf_fea};
@@ -166,6 +167,55 @@ pub fn eval_fea_json(script: &str, udl_kn_m: f64) -> Result<String, JsValue> {
     };
     let rep = solve_saf_fea(&saf_m, &opts).map_err(|e| JsValue::from_str(&e.to_string()))?;
     serde_json::to_string_pretty(&rep).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Runs 3D FEA with optional P-Delta geometric stiffness, modal seismic extraction, and lateral drift.
+#[wasm_bindgen]
+pub fn eval_fea_advanced_json(
+    script: &str,
+    udl_kn_m: f64,
+    p_delta: bool,
+    modal_modes: usize,
+    lateral_x_kn: f64,
+) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let saf_m = saf::extract_saf_model(session.model(), 0.025, "fixed");
+    let opts = FeaLoadOptions {
+        beam_udl_kn_m: if udl_kn_m.is_finite() { udl_kn_m } else { 25.0 },
+        p_delta,
+        modal_modes,
+        lateral_x_kn: if lateral_x_kn.is_finite() {
+            lateral_x_kn
+        } else {
+            0.0
+        },
+        ..FeaLoadOptions::default()
+    };
+    let rep = solve_saf_fea(&saf_m, &opts).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string_pretty(&rep).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Runs Todini–Pilati GGA pipe network hydraulics & ASHRAE equal-friction duct sizing as JSON.
+#[wasm_bindgen]
+pub fn eval_mep_json(
+    script: &str,
+    reservoir_head_m: f64,
+    target_friction_pa_m: f64,
+) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let head = if reservoir_head_m.is_finite() {
+        reservoir_head_m
+    } else {
+        40.0
+    };
+    let friction = if target_friction_pa_m.is_finite() && target_friction_pa_m > 0.0 {
+        target_friction_pa_m
+    } else {
+        0.8
+    };
+    let bundle = analyze_model_mep(session.model(), head, friction)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string_pretty(&bundle).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Evaluates a `RevCraft-Pipe` script and returns a compact WebGL2-ready mesh scene JSON
