@@ -19,8 +19,14 @@ RevCraft is a pure-Rust, zero-bloat, AI-agent-native BIM engine targeting **110%
   - `wasm-bindgen` zero-WASI WebAssembly package (`@revcraft/wasm`).
   - 110% Beyond Revit: Git-native semantic BIM diff (`revcraft diff`), IBC 2024 / ADA 2010 / ACI 318-19 compliance + SARIF 2.1.0 (`revcraft check`), CSI MasterFormat QTO & AACE Class 5 cost estimation (`revcraft qto`).
 
-## Wave 3 Targets
-- Analytic Hidden-Line Removal (HLR) sections & elevations on PDF sheets.
-- Structural Analytical Format (SAF) & BS 8666 bar bending schedule export.
-- Curved arc/spline walls and sloped glazing curtain systems.
-- Multi-user CRDT worksharing over Git refs.
+- **Wave 3 (v0.3.0)**:
+  - Analytic BVH-accelerated 2D Hidden-Line Removal (HLR) sections & elevations (`section-aa`, `section-bb`, `elev-north/south/east/west`) on Vector PDF 1.7 sheets with cut-loop poché, hidden-line dashed projection, and ISO 128 line weights.
+  - Curved arc (3-point + bulge) and cubic Bézier walls across all 6 layers (16-pt Gauss-Legendre arc-length quadrature, watertight B-Rep with curved openings, curved floor-plan PDF/SVG/DXF `LWPOLYLINE` bulge + IFC4X3 `IFCTRIMMEDCURVE(IFCCIRCLE)` / `IFCBSPLINECURVEWITHKNOTS`).
+  - BS 8666:2020 Bar Bending Schedules (`revcraft bbs`, Table 2 mandrel lookup, Table 3 shape codes `00`/`11`/`21`/`51`/`63`/`99` + seismic 135° links) and Nemetschek SAF v2.1.0 structural analytical export (`revcraft saf`, 3D spatial-hash node snapping + 7-sheet CSV/JSON/Markdown bundle).
+  - Git-native CRDT BIM worksharing (`refs/revcraft/worksets/*`, Hybrid Logical Clock, provably commutative/associative/idempotent LWW-Element-Map, CAS `git update-ref`, `revcraft workset claim|relinquish|status|sync`).
+
+## Wave 4 Targets
+- Sloped glazing curtain systems & parametric mullion/transom topology.
+- Native binary `.xlsx` SAF workbook writer & Eurocode 2 / ACI 318 ULS/SLS structural design checks.
+- Multi-story stair/railing detailing & clean-room `.rvt` `BasicFileInfo` + family geometry extraction.
+- Browser WebGPU/Canvas live viewer powered by `@revcraft/wasm`.

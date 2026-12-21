@@ -1,8 +1,15 @@
 //! Layer 0: Pure-Rust f64 geometry kernel, watertight mesh primitives,
 //! wall-opening boolean subdivision, 2D polygon ops, and topological invariants.
 
+pub mod curve;
+pub mod hlr;
 pub mod wave2;
 
+pub use curve::{ResolvedArc, WallCurve, arc_from_bulge, resolve_arc_3pt};
+pub use hlr::{
+    CutLoop, EdgeKind, HlrConfig, HlrResult, ProjectedSegment, SectionPlane, ViewPreset,
+    VisibilityMode, compute_hlr, extract_section_loops,
+};
 pub use wave2::{
     JoinConfig, JoinKind, Obb3, RebarCageResult, RebarCageSpec, SectionProperties,
     TrimmedWallPolygon, WShapeSpec, WallJoinInput, extrude_w_shape, generate_rebar_cage,

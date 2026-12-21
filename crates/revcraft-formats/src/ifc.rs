@@ -192,9 +192,58 @@ pub fn export_ifc4(model: &BimModel) -> String {
         let pl = next_id();
         let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{ax});");
         let wid = next_id();
+        let curve_desc = match wall.curve {
+            revcraft_geom::WallCurve::Line => String::new(),
+            revcraft_geom::WallCurve::Arc { mid } => {
+                if let Some(arc) = wall.curve.resolve_arc(wall.start, wall.end) {
+                    let cpt = next_id();
+                    let _ = writeln!(
+                        out,
+                        "#{cpt}=IFCCARTESIANPOINT(({:.6},{:.6}));",
+                        arc.center.x, arc.center.y
+                    );
+                    let cax = next_id();
+                    let _ = writeln!(out, "#{cax}=IFCAXIS2PLACEMENT2D(#{cpt},$);");
+                    let circ = next_id();
+                    let _ = writeln!(out, "#{circ}=IFCCIRCLE(#{cax},{:.6});", arc.radius);
+                    let trim = next_id();
+                    let _ = writeln!(
+                        out,
+                        "#{trim}=IFCTRIMMEDCURVE(#{circ},(IFCPARAMETERVALUE({:.6})),(IFCPARAMETERVALUE({:.6})),.T.,.PARAMETER.);",
+                        arc.start_angle,
+                        arc.start_angle + arc.sweep
+                    );
+                }
+                format!(";arc_mid=({:.4},{:.4})", mid.x, mid.y)
+            }
+            revcraft_geom::WallCurve::CubicBezier { c1, c2 } => {
+                let p0 = next_id();
+                let p1 = next_id();
+                let p2 = next_id();
+                let p3 = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{p0}=IFCCARTESIANPOINT(({:.6},{:.6}));",
+                    wall.start.x, wall.start.y
+                );
+                let _ = writeln!(out, "#{p1}=IFCCARTESIANPOINT(({:.6},{:.6}));", c1.x, c1.y);
+                let _ = writeln!(out, "#{p2}=IFCCARTESIANPOINT(({:.6},{:.6}));", c2.x, c2.y);
+                let _ = writeln!(
+                    out,
+                    "#{p3}=IFCCARTESIANPOINT(({:.6},{:.6}));",
+                    wall.end.x, wall.end.y
+                );
+                let bsp = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{bsp}=IFCBSPLINECURVEWITHKNOTS(3,(#{p0},#{p1},#{p2},#{p3}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);"
+                );
+                format!(";bezier=({:.4},{:.4},{:.4},{:.4})", c1.x, c1.y, c2.x, c2.y)
+            }
+        };
         let _ = writeln!(
             out,
-            "#{wid}=IFCWALL('{}',#{owner},'{}','type={};len={:.4};h={:.4};t={:.4};end=({:.4},{:.4})',$,#{pl},$,'{}',.STANDARD.);",
+            "#{wid}=IFCWALL('{}',#{owner},'{}','type={};len={:.4};h={:.4};t={:.4};end=({:.4},{:.4}){}',$,#{pl},$,'{}',.STANDARD.);",
             ifc_guid(&format!("wall:{}", wall.name)),
             step_str(&wall.name),
             step_str(&wall.assembly_type),
@@ -203,6 +252,7 @@ pub fn export_ifc4(model: &BimModel) -> String {
             wall.thickness_m,
             wall.end.x,
             wall.end.y,
+            curve_desc,
             step_str(&wall.mark)
         );
         wall_ifc_ids.insert(wall.name.clone(), (wid, pl));
@@ -563,6 +613,7 @@ pub fn import_ifc4(step: &str) -> BimModel {
                     top_level: None,
                     start,
                     end,
+                    curve: revcraft_geom::WallCurve::Line,
                     height_m: h,
                     thickness_m: t,
                     assembly_type: asm,

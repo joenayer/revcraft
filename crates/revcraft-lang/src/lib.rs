@@ -8,7 +8,7 @@ use revcraft_bim::{
     Window,
 };
 use revcraft_engine::{Observation, Session};
-use revcraft_geom::{LengthUnit, Vec2, Vec3};
+use revcraft_geom::{LengthUnit, Vec2, Vec3, WallCurve, arc_from_bulge};
 use std::collections::BTreeMap;
 use std::time::Instant;
 use thiserror::Error;
@@ -199,7 +199,7 @@ fn eval_call(
                 },
             );
         }
-        "wall" | "curtain_wall" => {
+        "wall" | "curtain_wall" | "arc_wall" => {
             let name = get_str(&pos, &kw, 0, "name", "W1");
             let start = get_pt2(&pos, &kw, 1, "start", Vec2::ZERO);
             let end = get_pt2(&pos, &kw, 2, "end", Vec2::new(5.0, 0.0));
@@ -219,6 +219,23 @@ fn eval_call(
             });
             let is_curtain = cmd == "curtain_wall" || get_bool(&kw, "curtain", false);
             let structural = get_bool(&kw, "structural", false);
+            let curve = if let Some(ArgVal::Pt2(mid)) = kw.get("arc_mid").or_else(|| kw.get("mid"))
+            {
+                WallCurve::Arc { mid: *mid }
+            } else if let Some(ArgVal::Num(bulge)) = kw.get("bulge") {
+                arc_from_bulge(start, end, *bulge)
+            } else if let Some(ArgVal::Poly(pts)) = kw.get("bezier")
+                && pts.len() >= 2
+            {
+                WallCurve::CubicBezier {
+                    c1: pts[0],
+                    c2: pts[1],
+                }
+            } else if cmd == "arc_wall" {
+                arc_from_bulge(start, end, 0.414_213_56)
+            } else {
+                WallCurve::Line
+            };
             let m = session.model_mut();
             let id = m.alloc_id();
             let phase = m.active_phase.clone();
@@ -232,6 +249,7 @@ fn eval_call(
                     top_level,
                     start,
                     end,
+                    curve,
                     height_m: h,
                     thickness_m: t,
                     assembly_type: assembly,

@@ -14,14 +14,30 @@ pub fn export_dxf(model: &BimModel, level_filter: Option<&str>) -> String {
         write_line(&mut out, "S-GRID", g.start.x, g.start.y, g.end.x, g.end.y);
     }
 
-    // Walls (two parallel face lines)
+    // Walls (parallel face lines for straight walls, LWPOLYLINE bulge=42 for arcs / sampled Bezier)
     for w in model.walls.values() {
         if let Some(lf) = level_filter
             && w.level != lf
         {
             continue;
         }
-        if let Some(dir) = w.end.minus(w.start).normalize() {
+        if let Some(arc) = w.curve.resolve_arc(w.start, w.end) {
+            let b = arc.bulge();
+            let _ = write!(
+                out,
+                "0\nLWPOLYLINE\n8\nA-WALL\n90\n2\n70\n0\n10\n{:.4}\n20\n{:.4}\n42\n{:.6}\n10\n{:.4}\n20\n{:.4}\n42\n0.0\n",
+                w.start.x, w.start.y, b, w.end.x, w.end.y
+            );
+        } else if w.curve.is_curved() {
+            let (left, right) = w
+                .curve
+                .sample_plan_faces(w.start, w.end, w.thickness_m, 0.005);
+            for poly in [&left, &right] {
+                for seg in poly.windows(2) {
+                    write_line(&mut out, "A-WALL", seg[0].x, seg[0].y, seg[1].x, seg[1].y);
+                }
+            }
+        } else if let Some(dir) = w.end.minus(w.start).normalize() {
             let n = dir.perp_left().scale(w.thickness_m * 0.5);
             let a0 = w.start.minus(n);
             let b0 = w.end.minus(n);

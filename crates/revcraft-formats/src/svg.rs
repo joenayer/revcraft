@@ -120,21 +120,17 @@ pub fn draw_floor_plan_svg(model: &BimModel, level_filter: Option<&str>) -> Stri
         );
     }
 
-    // Walls (cut-plane double line + hatch)
+    // Walls (cut-plane double line + hatch; supports straight, arc & cubic Bezier walls)
     for w in model.walls.values() {
         if let Some(lf) = level_filter
             && w.level != lf
         {
             continue;
         }
-        if let Some(dir) = w.end.minus(w.start).normalize() {
-            let n = dir.perp_left().scale(w.thickness_m * 0.5);
-            let pts = [
-                w.start.minus(n),
-                w.end.minus(n),
-                w.end.plus(n),
-                w.start.plus(n),
-            ];
+        let pts = w
+            .curve
+            .footprint_polygon(w.start, w.end, w.thickness_m, 0.005);
+        if pts.len() >= 3 {
             let pstr: Vec<String> = pts
                 .iter()
                 .map(|p| format!("{:.1},{:.1}", sx(p.x), sy(p.y)))

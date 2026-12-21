@@ -376,6 +376,7 @@ mod tests {
             top_level: None,
             start: a,
             end: b,
+            curve: revcraft_geom::WallCurve::Line,
             height_m: h,
             thickness_m: t,
             assembly_type: "Exterior_300mm".to_string(),

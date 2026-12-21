@@ -2,8 +2,10 @@
 //! for browser, Cloudflare Workers, and edge runtimes.
 
 use revcraft_bim::analysis::{check_building_code, code_report_to_sarif, compute_qto};
+use revcraft_bim::bbs::{RoundingMode, generate_bbs_for_model};
 use revcraft_engine::Session;
-use revcraft_formats::{glb, ifc, pdf, svg};
+use revcraft_formats::pdf::ViewPreset;
+use revcraft_formats::{glb, ifc, pdf, saf, svg};
 use revcraft_lang::eval_script;
 use wasm_bindgen::prelude::*;
 
@@ -62,6 +64,50 @@ pub fn compute_qto_json(script: &str, cci: f64) -> Result<String, JsValue> {
     let session = eval_strict(script)?;
     let qto = compute_qto(session.model(), cci);
     serde_json::to_string_pretty(&qto).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Renders an analytic HLR orthographic section/elevation sheet to Vector PDF 1.7.
+#[wasm_bindgen]
+pub fn eval_to_section_pdf(
+    script: &str,
+    section_preset: &str,
+    sheet_size: Option<String>,
+    show_hidden: bool,
+) -> Result<Vec<u8>, JsValue> {
+    let session = eval_strict(script)?;
+    let preset = ViewPreset::parse(section_preset)
+        .ok_or_else(|| JsValue::from_str("invalid section_preset"))?;
+    let sheet = pdf::SheetSize::parse(sheet_size.as_deref().unwrap_or("arch-d"));
+    Ok(pdf::export_hlr_section_pdf(
+        session.model(),
+        preset,
+        sheet,
+        show_hidden,
+    ))
+}
+
+/// Generates a BS 8666:2020 Bar Bending Schedule (BBS) as JSON.
+#[wasm_bindgen]
+pub fn eval_bbs_json(script: &str, strict_bs8666: bool) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let sched = generate_bbs_for_model(session.model(), RoundingMode::Ceil25, strict_bs8666);
+    serde_json::to_string_pretty(&sched).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Extracts a Nemetschek Structural Analytical Format (SAF v2.1.0) model as JSON.
+#[wasm_bindgen]
+pub fn eval_saf_json(
+    script: &str,
+    snap_tol_mm: f64,
+    support_type: Option<String>,
+) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let saf_m = saf::extract_saf_model(
+        session.model(),
+        snap_tol_mm * 1e-3,
+        support_type.as_deref().unwrap_or("fixed"),
+    );
+    serde_json::to_string_pretty(&saf_m).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 fn eval_strict(script: &str) -> Result<Session, JsValue> {

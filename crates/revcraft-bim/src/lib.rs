@@ -3,11 +3,12 @@
 //! Worksets, Views, Schedules, Sheets, and watertight 3D geometry generation.
 
 pub mod analysis;
+pub mod bbs;
 pub mod formula;
 
 use revcraft_geom::{
-    Aabb3, ColorRgb, LengthUnit, PolyMesh, Vec2, Vec3, WallOpeningCutout, polygon_area_2d,
-    polygon_perimeter_2d,
+    Aabb3, ColorRgb, LengthUnit, PolyMesh, Vec2, Vec3, WallCurve, WallOpeningCutout,
+    polygon_area_2d, polygon_perimeter_2d,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -218,6 +219,8 @@ pub struct Wall {
     pub top_level: Option<String>,
     pub start: Vec2,
     pub end: Vec2,
+    #[serde(default)]
+    pub curve: WallCurve,
     pub height_m: f64,
     pub thickness_m: f64,
     pub assembly_type: String,
@@ -230,7 +233,7 @@ pub struct Wall {
 
 impl Wall {
     pub fn length_m(&self) -> f64 {
-        self.start.distance(self.end)
+        self.curve.length(self.start, self.end)
     }
 
     pub fn gross_area_m2(&self) -> f64 {
@@ -707,14 +710,26 @@ impl BimModel {
             } else {
                 Category::Walls
             };
-            let mesh = PolyMesh::wall_with_openings(
-                wall.start,
-                wall.end,
-                wall.thickness_m,
-                z0,
-                z1,
-                &openings,
-            )
+            let mesh = if wall.curve.is_curved() {
+                PolyMesh::curved_wall_with_openings(
+                    wall.start,
+                    wall.end,
+                    wall.curve,
+                    wall.thickness_m,
+                    z0,
+                    z1,
+                    &openings,
+                )
+            } else {
+                PolyMesh::wall_with_openings(
+                    wall.start,
+                    wall.end,
+                    wall.thickness_m,
+                    z0,
+                    z1,
+                    &openings,
+                )
+            }
             .with_color(cat.default_color());
             out.push((wall.name.clone(), cat, wall.id, mesh));
         }
@@ -723,11 +738,15 @@ impl BimModel {
         for d in self.doors.values() {
             if let Some(wall) = self.walls.get(&d.host_wall) {
                 let z0 = self.level_elevation(&wall.level).unwrap_or(0.0) + d.sill_m;
-                if let Some(dir) = wall.end.minus(wall.start).normalize() {
-                    let p0 = wall.start.plus(dir.scale(d.offset_along_wall_m));
-                    let p1 = wall
-                        .start
-                        .plus(dir.scale(d.offset_along_wall_m + d.width_m));
+                let (p0, _) =
+                    wall.curve
+                        .sample_at_arc_length(wall.start, wall.end, d.offset_along_wall_m);
+                let (p1, _) = wall.curve.sample_at_arc_length(
+                    wall.start,
+                    wall.end,
+                    d.offset_along_wall_m + d.width_m,
+                );
+                if p0.distance(p1) > 1e-6 {
                     let mesh =
                         PolyMesh::wall_with_openings(p0, p1, 0.045, z0, z0 + d.height_m, &[])
                             .with_color(Category::Doors.default_color());
@@ -740,11 +759,15 @@ impl BimModel {
         for w in self.windows.values() {
             if let Some(wall) = self.walls.get(&w.host_wall) {
                 let z0 = self.level_elevation(&wall.level).unwrap_or(0.0) + w.sill_m;
-                if let Some(dir) = wall.end.minus(wall.start).normalize() {
-                    let p0 = wall.start.plus(dir.scale(w.offset_along_wall_m));
-                    let p1 = wall
-                        .start
-                        .plus(dir.scale(w.offset_along_wall_m + w.width_m));
+                let (p0, _) =
+                    wall.curve
+                        .sample_at_arc_length(wall.start, wall.end, w.offset_along_wall_m);
+                let (p1, _) = wall.curve.sample_at_arc_length(
+                    wall.start,
+                    wall.end,
+                    w.offset_along_wall_m + w.width_m,
+                );
+                if p0.distance(p1) > 1e-6 {
                     let mesh = PolyMesh::wall_with_openings(p0, p1, 0.03, z0, z0 + w.height_m, &[])
                         .with_color(Category::Windows.default_color());
                     out.push((w.name.clone(), Category::Windows, w.id, mesh));

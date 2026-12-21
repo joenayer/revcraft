@@ -1,11 +1,12 @@
 //! Layer 3: Transactional CoW BIM Engine (`Arc<BimModel>`), Strict BIM Invariant
 //! & Clash Detector, Semantic Selectors, Filesystem Sandbox Guard, and Compact Observations.
 
+pub mod crdt;
 pub mod diff;
 
 use revcraft_bim::{BimModel, Category};
-use revcraft_formats::{dxf, export_schedule_csv, glb, ifc, pdf, png_render, svg};
-use revcraft_geom::{Obb3, obb_sat_distance};
+use revcraft_formats::{dxf, export_schedule_csv, glb, ifc, pdf, png_render, saf, svg};
+use revcraft_geom::{Obb3, ViewPreset, obb_sat_distance};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -349,6 +350,23 @@ impl Session {
         view: &str,
         sheet: &str,
     ) -> Result<Vec<u8>, EngineError> {
+        self.export_to_path_full(path, roots, level_filter, size, view, sheet, None, false)
+    }
+
+    /// Exports the current model with full options including analytic HLR section/elevation PDFs
+    /// and Nemetschek SAF JSON (`.saf`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_to_path_full(
+        &self,
+        path: &Path,
+        roots: &[PathBuf],
+        level_filter: Option<&str>,
+        size: u32,
+        view: &str,
+        sheet: &str,
+        section: Option<ViewPreset>,
+        show_hidden: bool,
+    ) -> Result<Vec<u8>, EngineError> {
         let safe_path = validate_sandbox_path(path, roots)?;
         let ext = safe_path
             .extension()
@@ -361,9 +379,20 @@ impl Session {
             "obj" => glb::export_obj(&self.model).into_bytes(),
             "dxf" => dxf::export_dxf(&self.model, level_filter).into_bytes(),
             "svg" => svg::draw_floor_plan_svg(&self.model, level_filter).into_bytes(),
-            "pdf" => pdf::export_sheet_pdf(&self.model, level_filter, pdf::SheetSize::parse(sheet)),
+            "pdf" => {
+                let sheet_sz = pdf::SheetSize::parse(sheet);
+                if let Some(preset) = section {
+                    pdf::export_hlr_section_pdf(&self.model, preset, sheet_sz, show_hidden)
+                } else {
+                    pdf::export_sheet_pdf(&self.model, level_filter, sheet_sz)
+                }
+            }
             "png" => {
                 png_render::render_model_png(&self.model, size, png_render::RenderView::parse(view))
+            }
+            "saf" => {
+                let model = saf::extract_saf_model(&self.model, 0.010, "fixed");
+                serde_json::to_vec_pretty(&model).unwrap_or_default()
             }
             "csv" => export_schedule_csv(&self.model, "walls").into_bytes(),
             "json" => serde_json::to_vec_pretty(&*self.model).unwrap_or_default(),

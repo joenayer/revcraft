@@ -7,6 +7,7 @@ pub mod ifc;
 pub mod pdf;
 pub mod png_render;
 pub mod rvt_cfb;
+pub mod saf;
 pub mod step;
 pub mod svg;
 

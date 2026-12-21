@@ -247,8 +247,44 @@ test = "revcraft_bim::analysis::tests::ibc_2024_catches_narrow_door_and_emits_sa
 [[feature]]
 id = "BEYOND-004"
 area = "110% Beyond Revit"
-name = "Zero-WASI wasm-bindgen WebAssembly Target (IFC, SVG, PDF, GLB, SARIF, QTO)"
+name = "Zero-WASI wasm-bindgen WebAssembly Target (IFC, SVG, PDF, GLB, SARIF, QTO, BBS, SAF)"
 tier = "P1"
 status = "shipped"
 command = "cargo xtask wasm"
 test = "xtask::check_wasm_non_stub"
+
+[[feature]]
+id = "DOC-005"
+area = "Documentation"
+name = "Analytic Hidden-Line Removal (HLR) Sections & Elevations on Vector PDF 1.7 Sheets"
+tier = "P1"
+status = "shipped"
+command = "eval --out section.pdf --section section-aa --hidden-lines"
+test = "revcraft_geom::hlr::tests::hlr_culls_occluded_back_box_and_emits_section_cut_loop"
+
+[[feature]]
+id = "ARCH-008"
+area = "Architecture"
+name = "Curved Arc & Cubic Bezier Walls with Hosted Openings, IFC4X3 Curves & DXF Bulges"
+tier = "P1"
+status = "shipped"
+command = "wall(..., arc_mid=...|bulge=...|bezier=[...]) | arc_wall"
+test = "revcraft_geom::curve::tests::semicircular_arc_resolves_exact_radius_length_and_watertight_mesh"
+
+[[feature]]
+id = "STRUCT-003"
+area = "Structure"
+name = "BS 8666:2020 Bar Bending Schedules (BBS) & Nemetschek SAF v2.1.0 Structural Export"
+tier = "P1"
+status = "shipped"
+command = "bbs|saf"
+test = "revcraft_formats::saf::tests::saf_extracts_deterministic_1_bay_structural_frame"
+
+[[feature]]
+id = "BEYOND-005"
+area = "110% Beyond Revit"
+name = "Git-Native CRDT BIM Worksharing (HLC, LWW-Element-Map, Soft-Lock Worksets, refs/revcraft/worksets/*)"
+tier = "P1"
+status = "shipped"
+command = "workset claim|relinquish|status|sync"
+test = "revcraft_engine::crdt::tests::crdt_merge_is_commutative_associative_and_idempotent"

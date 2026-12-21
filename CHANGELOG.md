@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-12-21
+### Added
+- **Analytic HLR Sections & Elevations on Vector PDF 1.7**: BVH-accelerated 2D Cyrus-Beck segment-interval hidden-line removal (`revcraft_geom::hlr`) with section-plane cut-loop poché, orthographic view presets (`north`, `south`, `east`, `west`, `section-aa`), optional dashed hidden lines (`--hidden-lines`), and level datum tags.
+- **Curved Arc & Cubic Bézier Walls**: Parametric `WallCurve::{Line, Arc { mid }, CubicBezier { c1, c2 }}` across all 6 layers — 3-point circle center/radius resolution, DXF bulge (`42`) round-trip, 16-pt Gauss-Legendre arc-length quadrature, watertight curved wall solids with hosted doors/windows, IFC4X3 `IFCTRIMMEDCURVE(IFCCIRCLE)` & `IFCBSPLINECURVEWITHKNOTS`, SVG footprints, and `arc_wall(...)` / `arc_mid` / `bulge` / `bezier` DSL syntax.
+- **BS 8666:2020 Bar Bending Schedules & Nemetschek SAF v2.1.0 Export**: Exact Table 2 mandrel/radius lookup (`4d`/`7d`, `r = 87 mm` for `25 mm`), Table 3 shape codes (`00`, `11`, `21`, `51`, `63`, `99` + strict seismic 135° warning), 25 mm cut-length rounding, `revcraft bbs`, plus spatial-hash node-snapping `revcraft saf` JSON + 7-sheet CSV + Markdown export.
+- **Git-Native CRDT BIM Worksharing**: Pure-Rust state-based CvRDT (`revcraft_engine::crdt`) with Hybrid Logical Clock (`Hlc`), monotonic LWW-Element-Map + tombstones (provably commutative, associative, idempotent), non-blocking advisory workset soft-locks, and CAS `git update-ref` persistence under `refs/revcraft/worksets/<peer>` (`revcraft workset claim|relinquish|status|sync`).
+- **Expanded MCP & WASM**: `revcraft-mcp` `inspect(bbs, saf)` and `export(section, hidden_lines)`; `@revcraft/wasm` `eval_to_section_pdf`, `eval_bbs_json`, and `eval_saf_json`.
+
 ## [0.2.0] - 2026-12-21
 ### Added
 - **Clean-room `.rvt`/`.rfa` decoding**: 65,249-byte ECC page stripping, `Partitions/*` multi-member gzip scanning, Revit 2024+ `u64` ElementRecord category/bbox decoding, and `PartAtom` XML type extraction.

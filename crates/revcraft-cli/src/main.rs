@@ -4,9 +4,12 @@
 use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_csv, qto_to_markdown,
 };
+use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
 use revcraft_engine::Session;
+use revcraft_engine::crdt::{CrdtBimDoc, read_git_workset_refs, write_git_workset_ref};
 use revcraft_engine::diff::{diff_models, diff_to_markdown};
-use revcraft_formats::{export_schedule_csv, glb, ifc, pdf, rvt_cfb, svg};
+use revcraft_formats::pdf::ViewPreset;
+use revcraft_formats::{export_schedule_csv, glb, ifc, pdf, rvt_cfb, saf, svg};
 use revcraft_lang::{GRAMMAR_GBNF, SPEC_CORE, eval_script, topic_doc};
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -23,6 +26,9 @@ fn main() -> ExitCode {
         "diff" => cmd_diff(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "qto" => cmd_qto(&args[1..]),
+        "bbs" => cmd_bbs(&args[1..]),
+        "saf" => cmd_saf(&args[1..]),
+        "workset" => cmd_workset(&args[1..]),
         "rvt-inspect" => cmd_rvt_inspect(&args[1..]),
         "ifc-import" => cmd_ifc_import(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
@@ -50,6 +56,9 @@ USAGE:
   revcraft diff <BASE.rcp|.ifc> <TARGET.rcp|.ifc> [--json]
   revcraft check <SCRIPT.rcp|.ifc> [--format text|json|sarif] [--strict-metric]
   revcraft qto <SCRIPT.rcp|.ifc> [--format md|csv|json] [--cci <FLOAT>]
+  revcraft bbs <SCRIPT.rcp|.ifc> [--format md|csv|json] [--rounding ceil25|nearest25] [--strict-bs8666]
+  revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--out <DIR>]
+  revcraft workset <claim|relinquish|status|sync> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
   revcraft rvt-inspect <FILE.rvt|.rfa> [--json]
   revcraft ifc-import <FILE.ifc> [--out model.glb|sheet.pdf|plan.svg]
   revcraft spec [--gbnf | --topic <arch|struct|mep|families|views|formats|invariants>]
@@ -60,6 +69,8 @@ EVAL OPTIONS:
   --out, -o <PATHS>        Comma-separated outputs (.ifc,.glb,.obj,.dxf,.svg,.pdf,.png,.csv,.json)
   --draw <FILE.svg>        Export 2D architectural floor plan SVG
   --sheet <ANSI-D|ARCH-D|A1|A3>  Vector PDF 1.7 sheet size (default: ARCH-D)
+  --section <north|south|east|west|section-aa>  Analytic HLR section/elevation PDF view
+  --hidden-lines           Draw occluded edges as dashed lines in HLR PDF views
   --render <FILE.png>      Export headless 3D PNG render
   --view <iso|top|front|right>  3D render camera view (default: iso)
   --size <PX>              3D PNG resolution (default: 512)
@@ -96,6 +107,8 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut view = "iso".to_string();
     let mut sheet = "arch-d".to_string();
+    let mut section: Option<ViewPreset> = None;
+    let mut show_hidden = false;
     let mut size: u32 = 512;
     let mut level_filter: Option<String> = None;
     let mut schedule_kind: Option<String> = None;
@@ -136,6 +149,15 @@ fn cmd_eval(args: &[String]) -> ExitCode {
                 };
                 sheet = v.clone();
             }
+            "--section" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| ViewPreset::parse(s)) else {
+                    eprintln!("invalid --section (expected north|south|east|west|section-aa)");
+                    return ExitCode::from(2);
+                };
+                section = Some(v);
+            }
+            "--hidden-lines" => show_hidden = true,
             "--view" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -220,13 +242,15 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     }
 
     for out_path in &outputs {
-        if let Err(e) = session.export_to_path_with_sheet(
+        if let Err(e) = session.export_to_path_full(
             out_path,
             &roots,
             level_filter.as_deref(),
             size,
             &view,
             &sheet,
+            section,
+            show_hidden,
         ) {
             eprintln!("export {} failed: {e}", out_path.display());
             return ExitCode::from(1);
@@ -248,6 +272,292 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn cmd_bbs(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut rounding = RoundingMode::Ceil25;
+    let mut strict_bs8666 = true;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --format");
+                    return ExitCode::from(2);
+                };
+                format = v.to_ascii_lowercase();
+            }
+            "--rounding" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --rounding");
+                    return ExitCode::from(2);
+                };
+                rounding = RoundingMode::parse(v);
+            }
+            "--strict-bs8666" => strict_bs8666 = true,
+            "--no-strict-bs8666" => strict_bs8666 = false,
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!("usage: revcraft bbs <SCRIPT.rcp|.ifc> [--format md|csv|json]");
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let sched = generate_bbs_for_model(&model, rounding, strict_bs8666);
+    match format.as_str() {
+        "csv" => print!("{}", bbs_to_csv(&sched)),
+        "json" => println!(
+            "{}",
+            serde_json::to_string_pretty(&sched).unwrap_or_default()
+        ),
+        _ => print!("{}", bbs_to_markdown(&sched)),
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_saf(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut snap_tol_mm = 10.0_f64;
+    let mut support = "fixed".to_string();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    format = v.to_ascii_lowercase();
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
+            "--snap-tol-mm" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) {
+                    snap_tol_mm = v;
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
+            "--support" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    support = v.clone();
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_dir = Some(PathBuf::from(v));
+                } else {
+                    return ExitCode::from(2);
+                }
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!("usage: revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--out <DIR>]");
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let saf_model = saf::extract_saf_model(&model, snap_tol_mm * 1e-3, &support);
+    if let Some(dir) = out_dir {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("mkdir {} failed: {e}", dir.display());
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::write(
+            dir.join("saf_model.json"),
+            serde_json::to_string_pretty(&saf_model).unwrap_or_default(),
+        ) {
+            eprintln!("write saf_model.json failed: {e}");
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::write(dir.join("SAF_SUMMARY.md"), saf::saf_to_markdown(&saf_model))
+        {
+            eprintln!("write SAF_SUMMARY.md failed: {e}");
+            return ExitCode::from(1);
+        }
+        let csv_dir = dir.join("csv");
+        if let Err(e) = std::fs::create_dir_all(&csv_dir) {
+            eprintln!("mkdir {} failed: {e}", csv_dir.display());
+            return ExitCode::from(1);
+        }
+        for (fname, content) in saf::saf_to_csv_bundle(&saf_model) {
+            if let Err(e) = std::fs::write(csv_dir.join(&fname), content) {
+                eprintln!("write {fname} failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+        println!("SAF bundle written to {}", dir.display());
+        return ExitCode::SUCCESS;
+    }
+    match format.as_str() {
+        "json" => println!(
+            "{}",
+            serde_json::to_string_pretty(&saf_model).unwrap_or_default()
+        ),
+        "csv" => {
+            for (name, csv) in saf::saf_to_csv_bundle(&saf_model) {
+                println!("=== {name} ===\n{csv}");
+            }
+        }
+        _ => print!("{}", saf::saf_to_markdown(&saf_model)),
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_workset(args: &[String]) -> ExitCode {
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!(
+            "usage: revcraft workset <claim|relinquish|status|sync> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]"
+        );
+        return ExitCode::from(2);
+    };
+    let mut peer = "local".to_string();
+    let mut workset = "Architecture".to_string();
+    let mut repo = PathBuf::from(".");
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--peer" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --peer");
+                    return ExitCode::from(2);
+                };
+                peer = v.clone();
+            }
+            "--workset" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --workset");
+                    return ExitCode::from(2);
+                };
+                workset = v.clone();
+            }
+            "--repo" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --repo");
+                    return ExitCode::from(2);
+                };
+                repo = PathBuf::from(v);
+            }
+            other => {
+                eprintln!("unknown argument for workset: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+
+    let refs = match read_git_workset_refs(&repo) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("workset read failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut merged = CrdtBimDoc::new(&peer, now_ms);
+    let mut total_conflicts = 0usize;
+    for (_, remote) in &refs {
+        let rep = merged.merge(remote, now_ms);
+        total_conflicts += rep.conflicts.len();
+    }
+    match action {
+        "status" => {
+            println!(
+                "CRDT Worksets: peers={} active_elements={} conflicts={}",
+                refs.len(),
+                merged.active_elements().len(),
+                total_conflicts
+            );
+            for (ws, entry) in &merged.workset_claims {
+                println!("- {ws}: {}", entry.value.as_deref().unwrap_or("unclaimed"));
+            }
+            ExitCode::SUCCESS
+        }
+        "claim" => {
+            merged.claim_workset(&workset, now_ms);
+            match write_git_workset_ref(&repo, &merged) {
+                Ok(oid) => {
+                    println!("claimed workset '{workset}' as '{peer}' (ref blob {oid})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("claim failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "relinquish" => {
+            merged.relinquish_workset(&workset, now_ms);
+            match write_git_workset_ref(&repo, &merged) {
+                Ok(oid) => {
+                    println!("relinquished workset '{workset}' as '{peer}' (ref blob {oid})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("relinquish failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "sync" => match write_git_workset_ref(&repo, &merged) {
+            Ok(oid) => {
+                println!(
+                    "synced peer '{peer}' across {} peer refs (active={}, conflicts={}, blob={oid})",
+                    refs.len(),
+                    merged.active_elements().len(),
+                    total_conflicts
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("sync failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        other => {
+            eprintln!("unknown workset action: {other}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn cmd_diff(args: &[String]) -> ExitCode {

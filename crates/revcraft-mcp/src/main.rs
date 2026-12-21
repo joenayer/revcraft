@@ -6,8 +6,10 @@
 use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_markdown,
 };
+use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
 use revcraft_engine::Session;
-use revcraft_formats::export_schedule_csv;
+use revcraft_formats::pdf::ViewPreset;
+use revcraft_formats::{export_schedule_csv, saf};
 use revcraft_lang::{SPEC_CORE, eval_script, topic_doc};
 use serde_json::{Value, json};
 use std::io::{BufRead as _, Write as _};
@@ -155,7 +157,9 @@ pub fn tools_schema() -> Value {
                     "lint": { "type": "boolean" },
                     "code_check": { "type": "string", "enum": ["summary", "sarif"] },
                     "qto": { "type": "boolean" },
-                    "cci": { "type": "number" }
+                    "cci": { "type": "number" },
+                    "bbs": { "type": "string", "enum": ["md", "csv", "json"] },
+                    "saf": { "type": "string", "enum": ["md", "json"] }
                 }
             }
         },
@@ -181,6 +185,8 @@ pub fn tools_schema() -> Value {
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "level": { "type": "string" },
                     "sheet": { "type": "string", "enum": ["ansi-d", "arch-d", "a1", "a3"] },
+                    "section": { "type": "string", "enum": ["north", "south", "east", "west", "section-aa"] },
+                    "hidden_lines": { "type": "boolean" },
                     "view": { "type": "string" },
                     "size": { "type": "integer" }
                 }
@@ -283,6 +289,24 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
                 let qto = compute_qto(session.model(), cci);
                 lines.push(qto_to_markdown(&qto));
             }
+            if let Some(bbs_fmt) = args.get("bbs").and_then(Value::as_str) {
+                let sched = generate_bbs_for_model(session.model(), RoundingMode::Ceil25, true);
+                let txt = match bbs_fmt {
+                    "csv" => bbs_to_csv(&sched),
+                    "json" => serde_json::to_string_pretty(&sched).unwrap_or_default(),
+                    _ => bbs_to_markdown(&sched),
+                };
+                lines.push(txt);
+            }
+            if let Some(saf_fmt) = args.get("saf").and_then(Value::as_str) {
+                let saf_m = saf::extract_saf_model(session.model(), 0.010, "fixed");
+                let txt = if saf_fmt == "json" {
+                    serde_json::to_string_pretty(&saf_m).unwrap_or_default()
+                } else {
+                    saf::saf_to_markdown(&saf_m)
+                };
+                lines.push(txt);
+            }
             if args.get("lint").and_then(Value::as_bool).unwrap_or(false) || lines.is_empty() {
                 let obs = session.observe(0.0, true);
                 lines.push(obs.text);
@@ -328,19 +352,29 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
                 .get("sheet")
                 .and_then(Value::as_str)
                 .unwrap_or("arch-d");
+            let section = args
+                .get("section")
+                .and_then(Value::as_str)
+                .and_then(ViewPreset::parse);
+            let hidden = args
+                .get("hidden_lines")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let size = args.get("size").and_then(Value::as_u64).unwrap_or(512) as u32;
             let mut summary = Vec::new();
             let mut is_err = false;
             if let Some(paths) = args.get("paths").and_then(Value::as_array) {
                 for p in paths {
                     if let Some(ps) = p.as_str() {
-                        match session.export_to_path_with_sheet(
+                        match session.export_to_path_full(
                             &PathBuf::from(ps),
                             roots,
                             level,
                             size,
                             view,
                             sheet,
+                            section,
+                            hidden,
                         ) {
                             Ok(bytes) => summary.push(format!("{ps}: {} bytes", bytes.len())),
                             Err(e) => {
