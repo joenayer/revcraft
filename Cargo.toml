@@ -22,7 +22,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -34,11 +34,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-revcraft-geom = { version = "0.5.0", path = "crates/revcraft-geom" }
-revcraft-bim = { version = "0.5.0", path = "crates/revcraft-bim" }
-revcraft-formats = { version = "0.5.0", path = "crates/revcraft-formats" }
-revcraft-engine = { version = "0.5.0", path = "crates/revcraft-engine" }
-revcraft-lang = { version = "0.5.0", path = "crates/revcraft-lang" }
+revcraft-geom = { version = "0.6.0", path = "crates/revcraft-geom" }
+revcraft-bim = { version = "0.6.0", path = "crates/revcraft-bim" }
+revcraft-formats = { version = "0.6.0", path = "crates/revcraft-formats" }
+revcraft-engine = { version = "0.6.0", path = "crates/revcraft-engine" }
+revcraft-lang = { version = "0.6.0", path = "crates/revcraft-lang" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

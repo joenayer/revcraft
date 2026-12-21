@@ -64,7 +64,7 @@ USAGE:
   revcraft qto <SCRIPT.rcp|.ifc> [--format md|csv|json] [--cci <FLOAT>]
   revcraft bbs <SCRIPT.rcp|.ifc> [--format md|csv|json] [--rounding ceil25|nearest25] [--strict-bs8666]
   revcraft design <SCRIPT.rcp|.ifc> [--code ec2|aci318|both] [--format md|json]
-  revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]
+  revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]
   revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--xlsx <FILE.xlsx>] [--out <DIR>]
   revcraft workset <claim|relinquish|status|sync|compact> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
   revcraft rvt-inspect <FILE.rvt|.rfa> [--json]
@@ -858,6 +858,7 @@ fn cmd_qto(args: &[String]) -> ExitCode {
 fn cmd_fea(args: &[String]) -> ExitCode {
     let mut format = "md".to_string();
     let mut udl_kn_m: f64 = 25.0;
+    let mut slab_kpa: f64 = 0.0;
     let mut self_weight: f64 = 1.35;
     let mut snap_tol_mm: f64 = 25.0;
     let mut support = "fixed".to_string();
@@ -889,6 +890,18 @@ fn cmd_fea(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 udl_kn_m = v;
+            }
+            "--slab-kpa" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                else {
+                    eprintln!("invalid --slab-kpa value");
+                    return ExitCode::from(2);
+                };
+                slab_kpa = v;
             }
             "--self-weight" => {
                 i += 1;
@@ -937,7 +950,7 @@ fn cmd_fea(args: &[String]) -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]"
+            "usage: revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]"
         );
         return ExitCode::from(2);
     };
@@ -956,8 +969,9 @@ fn cmd_fea(args: &[String]) -> ExitCode {
     }
     let opts = FeaLoadOptions {
         beam_udl_kn_m: udl_kn_m,
+        slab_pressure_kpa: slab_kpa,
         self_weight_factor: self_weight,
-        nodal_loads: Vec::new(),
+        ..FeaLoadOptions::default()
     };
     let rep = match solve_saf_fea(&saf_model, &opts) {
         Ok(r) => r,

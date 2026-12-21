@@ -37,8 +37,14 @@ RevCraft is a pure-Rust, zero-bloat, AI-agent-native BIM engine targeting **110%
   - Clean-room `.rfa` extrusion/sweep/revolve/blend solid primitive decoding (`decode_rfa_primitives`, `rfa_primitives_to_meshes`) with watertight B-Rep output and explicit recovery diagnostics.
   - Interactive 2D Floor Plan (SVG) & Analytic HLR Section A-A (SVG) viewport tabs, WebGL2 offscreen color-ID framebuffer click-to-inspect BIM property drawer, and live 3D FEA readout in `web/viewer/`.
 
-## Wave 6 Targets
+- **Wave 6 (v0.6.0)**:
+  - Automatic SAF intermediate node splitting (`saf::split_curve_members_and_surfaces`) so continuous multi-story columns, multi-bay beams, and floor/wall surface boundaries split cleanly at intermediate intersections (fixing `examples/two_story_office.rcp` out of the box).
+  - Sparse Reverse Cuthill-McKee (RCM) + Bathe `COLSOL` Skyline `LDL^T` solver (`12,000` native / `4,800` wasm32 DOFs) + 18×18 flat-shell (`CST` + Batoz `DKT` + stabilized drilling DOF) slab/shear-wall plate FEA verified against Navier's analytical simply-supported square plate benchmark.
+  - Clean-room binary `.rvt` `Global/ElemTable` (strict 12/28/40-byte strides + owner edges), `Formats/Latest` & `Global/PartitionTable` text-line extractors, `EPIS`-prefixed `Global/History` (MS-DTYP mixed-endian episode GUIDs + lossless `UniqueId` synthesis), `Partitions/*` `GStep` marker counting, RFC 1950 zlib + `total_in()` zip-bomb guard, and semantic stream-coverage grading.
+  - 2 new repo-local domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (`fea-structural-solver`, `rvt-binary-forensics` — 23 total repo-local skills).
+
+## Wave 7 Targets
 - Nonlinear P-Delta second-order geometric stiffness (`K_G`) & modal eigenvalue analysis for seismic response spectrum design.
+- MEP hydraulic/airflow network Hardy-Cross / Todini-Pilati GGA pressure-drop & ASHRAE duct sizing solver.
 - Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer.
-- IFC4X3 `IfcReinforcingBar` / `IfcStructuralCurveMember` full round-trip import & export from automated FEA rebar detailing.
-- 2D interactive dimension/annotation editing & sheet-layout composition directly in `web/viewer/`.
+- IFC4X3 `IfcReinforcingBar` / `IfcStructuralCurveMember` / `IfcAlignment` infrastructure round-trip & 4D/5D cost-schedule QTO.

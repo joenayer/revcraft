@@ -207,6 +207,14 @@ impl NodeSnapper {
         name
     }
 
+    pub fn nodes(&self) -> &[SafPointConnection] {
+        &self.nodes
+    }
+
+    pub fn tol_m(&self) -> f64 {
+        self.tol_m
+    }
+
     pub fn into_nodes(self) -> (Vec<SafPointConnection>, usize) {
         (self.nodes, self.merges)
     }
@@ -473,6 +481,11 @@ pub fn extract_saf_model(model: &BimModel, snap_tol_m: f64, support_type: &str) 
         });
     }
 
+    // 5b. Automatic intermediate node splitting for continuous multi-story columns,
+    // multi-bay beams, and collinear surface boundary edges so SAF frames & slabs
+    // share exact nodal DOFs at every T-junction and crossing.
+    split_curve_members_and_surfaces(&mut curve_members, &mut surface_members, &mut snapper);
+
     // 6. Default Load Cases (Permanent Self weight + Variable Live)
     let load_cases = vec![
         SafLoadCase {
@@ -509,6 +522,274 @@ pub fn extract_saf_model(model: &BimModel, snap_tol_m: f64, support_type: &str) 
         surface_members,
         point_supports,
         load_cases,
+    }
+}
+
+fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+/// Closest-point parameters `(t, s)` and 3D distance between segments `A->B` and `C->D`.
+fn segment_segment_closest(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> (f64, f64, Vec3, Vec3, f64) {
+    let u = v3_sub(b, a);
+    let v = v3_sub(d, c);
+    let w = v3_sub(a, c);
+    let a_dot = u.dot(u);
+    let b_dot = u.dot(v);
+    let c_dot = v.dot(v);
+    let d_dot = u.dot(w);
+    let e_dot = v.dot(w);
+    let denom = a_dot * c_dot - b_dot * b_dot;
+
+    let (s_n, s_d, t_n, t_d) = if denom < 1e-12 {
+        (0.0, 1.0, e_dot, c_dot)
+    } else {
+        let mut sn = b_dot * e_dot - c_dot * d_dot;
+        let mut tn = a_dot * e_dot - b_dot * d_dot;
+        let mut sd = denom;
+        let mut td = denom;
+        if sn < 0.0 {
+            sn = 0.0;
+            tn = e_dot;
+            td = c_dot;
+        } else if sn > sd {
+            sn = sd;
+            tn = e_dot + b_dot;
+            td = c_dot;
+        }
+        if tn < 0.0 {
+            tn = 0.0;
+            if -d_dot < 0.0 {
+                sn = 0.0;
+            } else if -d_dot > a_dot {
+                sn = sd;
+            } else {
+                sn = -d_dot;
+                sd = a_dot;
+            }
+        } else if tn > td {
+            tn = td;
+            if (-d_dot + b_dot) < 0.0 {
+                sn = 0.0;
+            } else if (-d_dot + b_dot) > a_dot {
+                sn = sd;
+            } else {
+                sn = -d_dot + b_dot;
+                sd = a_dot;
+            }
+        }
+        (sn, sd, tn, td)
+    };
+
+    let t = if s_n.abs() < 1e-12 || s_d.abs() < 1e-12 {
+        0.0
+    } else {
+        (s_n / s_d).clamp(0.0, 1.0)
+    };
+    let s = if t_n.abs() < 1e-12 || t_d.abs() < 1e-12 {
+        0.0
+    } else {
+        (t_n / t_d).clamp(0.0, 1.0)
+    };
+    let p_ab = v3_add(a, u.scale(t));
+    let p_cd = v3_add(c, v.scale(s));
+    (t, s, p_ab, p_cd, p_ab.distance(p_cd))
+}
+
+/// Splits continuous 1D curve members at any interior member-member crossing or snapped node
+/// within `snapper.tol_m()`, and inserts collinear boundary nodes along `SafSurfaceMember` edges.
+fn split_curve_members_and_surfaces(
+    curve_members: &mut Vec<SafCurveMember>,
+    surface_members: &mut [SafSurfaceMember],
+    snapper: &mut NodeSnapper,
+) {
+    let tol = snapper.tol_m();
+
+    // Pass 1: Detect interior member-member crossings (e.g., mid-story column crossing mid-bay beam)
+    // and insert their intersection point into `snapper` so both members share an exact node ID.
+    let node_pos_map: BTreeMap<String, Vec3> = snapper
+        .nodes()
+        .iter()
+        .map(|n| (n.name.clone(), Vec3::new(n.x_m, n.y_m, n.z_m)))
+        .collect();
+    let seg_coords: Vec<Option<(Vec3, Vec3, f64)>> = curve_members
+        .iter()
+        .map(|m| {
+            let a = *node_pos_map.get(&m.begin_node)?;
+            let b = *node_pos_map.get(&m.end_node)?;
+            let len = a.distance(b);
+            (len > tol).then_some((a, b, len))
+        })
+        .collect();
+
+    let mut new_crossings: Vec<Vec3> = Vec::new();
+    for i in 0..seg_coords.len() {
+        let Some((a, b, len_a)) = seg_coords[i] else {
+            continue;
+        };
+        let eps_a = (tol / len_a).max(1e-6);
+        for seg_j in seg_coords.iter().skip(i + 1) {
+            let Some((c, d, len_b)) = *seg_j else {
+                continue;
+            };
+            let eps_b = (tol / len_b).max(1e-6);
+            let (t, s, p_ab, p_cd, dist) = segment_segment_closest(a, b, c, d);
+            if dist <= tol && ((t > eps_a && t < 1.0 - eps_a) || (s > eps_b && s < 1.0 - eps_b)) {
+                new_crossings.push(v3_add(p_ab, p_cd).scale(0.5));
+            }
+        }
+    }
+    for pt in new_crossings {
+        let _ = snapper.get_or_insert(pt);
+    }
+
+    // Pass 2: Split every 1D curve member at all snapped nodes lying strictly inside the segment.
+    let all_nodes: Vec<(String, Vec3)> = snapper
+        .nodes()
+        .iter()
+        .map(|n| (n.name.clone(), Vec3::new(n.x_m, n.y_m, n.z_m)))
+        .collect();
+    let pos_lookup: BTreeMap<&str, Vec3> = all_nodes
+        .iter()
+        .map(|(name, p)| (name.as_str(), *p))
+        .collect();
+
+    let mut split_members = Vec::with_capacity(curve_members.len());
+    for m in curve_members.drain(..) {
+        let (Some(&a), Some(&b)) = (
+            pos_lookup.get(m.begin_node.as_str()),
+            pos_lookup.get(m.end_node.as_str()),
+        ) else {
+            split_members.push(m);
+            continue;
+        };
+        let ab = v3_sub(b, a);
+        let len_sq = ab.dot(ab);
+        let len = len_sq.sqrt();
+        if len <= tol {
+            split_members.push(m);
+            continue;
+        }
+        let eps = (tol / len).max(1e-6);
+
+        let mut splits: Vec<(f64, String, Vec3)> = Vec::new();
+        for (n_name, p) in &all_nodes {
+            if n_name == &m.begin_node || n_name == &m.end_node {
+                continue;
+            }
+            let t = v3_sub(*p, a).dot(ab) / len_sq;
+            if t > eps && t < 1.0 - eps {
+                let proj = v3_add(a, ab.scale(t));
+                if p.distance(proj) <= tol {
+                    splits.push((t, n_name.clone(), *p));
+                }
+            }
+        }
+
+        if splits.is_empty() {
+            split_members.push(m);
+            continue;
+        }
+
+        splits.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+        // Deduplicate split nodes within `tol` along the member axis.
+        let mut chain: Vec<(String, Vec3)> = Vec::with_capacity(splits.len() + 2);
+        chain.push((m.begin_node.clone(), a));
+        let mut prev_t = 0.0_f64;
+        for (t, n_name, p) in splits {
+            if (t - prev_t) * len > tol && (1.0 - t) * len > tol {
+                chain.push((n_name, p));
+                prev_t = t;
+            }
+        }
+        chain.push((m.end_node.clone(), b));
+
+        if chain.len() <= 2 {
+            split_members.push(m);
+            continue;
+        }
+
+        for (seg_idx, win) in chain.windows(2).enumerate() {
+            let (ref n0, p0) = win[0];
+            let (ref n1, p1) = win[1];
+            let sub_name = format!("{}#{}", m.name, seg_idx + 1);
+            let sub_id =
+                deterministic_uuid(&format!("SPLIT:{}:{}:{}:{}", m.id, seg_idx + 1, n0, n1));
+            split_members.push(SafCurveMember {
+                id: sub_id,
+                name: sub_name,
+                member_type: m.member_type.clone(),
+                cross_section: m.cross_section.clone(),
+                nodes: vec![n0.clone(), n1.clone()],
+                segments: vec!["Line".into()],
+                begin_node: n0.clone(),
+                end_node: n1.clone(),
+                length_m: p0.distance(p1),
+                geometrical_shape: m.geometrical_shape.clone(),
+                lcs: m.lcs.clone(),
+                lcs_rotation_deg: m.lcs_rotation_deg,
+                lcs_vec_x: m.lcs_vec_x,
+                lcs_vec_y: m.lcs_vec_y,
+                lcs_vec_z: m.lcs_vec_z,
+                system_line: m.system_line.clone(),
+                layer: m.layer.clone(),
+            });
+        }
+    }
+    *curve_members = split_members;
+
+    // Pass 3: Insert collinear interior nodes along each surface member's boundary edges
+    // so floor slabs and shear walls share exact DOFs with intermediate columns and beams.
+    for surf in surface_members.iter_mut() {
+        if surf.nodes.len() < 3 {
+            continue;
+        }
+        let mut expanded: Vec<String> = Vec::with_capacity(surf.nodes.len());
+        let n_verts = surf.nodes.len();
+        for idx in 0..n_verts {
+            let n_a = &surf.nodes[idx];
+            let n_b = &surf.nodes[(idx + 1) % n_verts];
+            expanded.push(n_a.clone());
+            let (Some(&a), Some(&b)) = (pos_lookup.get(n_a.as_str()), pos_lookup.get(n_b.as_str()))
+            else {
+                continue;
+            };
+            let ab = v3_sub(b, a);
+            let len_sq = ab.dot(ab);
+            let len = len_sq.sqrt();
+            if len <= tol {
+                continue;
+            }
+            let eps = (tol / len).max(1e-6);
+            let mut edge_splits: Vec<(f64, String)> = Vec::new();
+            for (n_name, p) in &all_nodes {
+                if n_name == n_a || n_name == n_b || surf.nodes.contains(n_name) {
+                    continue;
+                }
+                let t = v3_sub(*p, a).dot(ab) / len_sq;
+                if t > eps && t < 1.0 - eps && p.distance(v3_add(a, ab.scale(t))) <= tol {
+                    edge_splits.push((t, n_name.clone()));
+                }
+            }
+            edge_splits.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+            let mut prev_t = 0.0_f64;
+            for (t, n_name) in edge_splits {
+                if (t - prev_t) * len > tol && (1.0 - t) * len > tol && !expanded.contains(&n_name)
+                {
+                    expanded.push(n_name);
+                    prev_t = t;
+                }
+            }
+        }
+        if expanded.len() > surf.nodes.len() {
+            surf.edges = vec!["Line".into(); expanded.len()];
+            surf.nodes = expanded;
+        }
     }
 }
 
@@ -870,5 +1151,112 @@ mod tests {
         assert_eq!(csvs.len(), 7);
         assert!(csvs["StructuralCurveMember.csv"].contains("Column"));
         assert!(csvs["StructuralSurfaceMember.csv"].contains("Plate"));
+    }
+
+    #[test]
+    fn saf_splits_continuous_multi_story_columns_and_multi_bay_beams() {
+        let mut m = BimModel::new("Multi-Story Split Frame");
+        m.levels.insert(
+            "L1".into(),
+            Level {
+                id: 1,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        m.levels.insert(
+            "L2".into(),
+            Level {
+                id: 2,
+                name: "L2".into(),
+                elevation_m: 3.2,
+            },
+        );
+        m.levels.insert(
+            "Roof".into(),
+            Level {
+                id: 3,
+                name: "Roof".into(),
+                elevation_m: 6.4,
+            },
+        );
+        for (i, x) in [0.0, 6.0, 12.0].iter().enumerate() {
+            let cname = format!("Col_{i}");
+            m.columns.insert(
+                cname.clone(),
+                StructuralColumn {
+                    id: 10 + i as u64,
+                    name: cname.clone(),
+                    mark: cname,
+                    base_level: "L1".into(),
+                    top_level: Some("Roof".into()),
+                    position: Vec2::new(*x, 0.0),
+                    width_m: 0.4,
+                    depth_m: 0.4,
+                    height_m: 6.4,
+                    circular: false,
+                    material: "Concrete".into(),
+                    phase: "New Construction".into(),
+                },
+            );
+            let fname = format!("Ftg_{i}");
+            m.foundations.insert(
+                fname.clone(),
+                Foundation {
+                    id: 20 + i as u64,
+                    name: fname,
+                    level: "L1".into(),
+                    position: Vec2::new(*x, 0.0),
+                    width_m: 1.5,
+                    length_m: 1.5,
+                    depth_m: 0.5,
+                    material: "Concrete".into(),
+                    phase: "New Construction".into(),
+                },
+            );
+        }
+        // Single continuous 12m beam at L2 passing through Col_0, Col_1 (mid-span!), and Col_2
+        m.beams.insert(
+            "Beam_S".into(),
+            StructuralBeam {
+                id: 30,
+                name: "Beam_S".into(),
+                mark: "Beam_S".into(),
+                level: "L1".into(),
+                start: Vec3::new(0.0, 0.0, 3.2),
+                end: Vec3::new(12.0, 0.0, 3.2),
+                width_m: 0.3,
+                depth_m: 0.5,
+                profile: "300x500".into(),
+                material: "Concrete".into(),
+                phase: "New Construction".into(),
+            },
+        );
+
+        let saf = extract_saf_model(&m, 0.025, "fixed");
+        // 3 continuous 2-story columns -> 6 sub-columns; 1 continuous 2-bay beam -> 2 sub-beams
+        assert_eq!(saf.curve_members.len(), 8);
+        assert!(saf.curve_members.iter().any(|c| c.name == "Col_1#1"));
+        assert!(saf.curve_members.iter().any(|c| c.name == "Col_1#2"));
+        assert!(saf.curve_members.iter().any(|c| c.name == "Beam_S#1"));
+        assert!(saf.curve_members.iter().any(|c| c.name == "Beam_S#2"));
+        // Mid-column Col_1#1 end_node must equal Beam_S#1 end_node and Beam_S#2 begin_node
+        let c1_bot = saf
+            .curve_members
+            .iter()
+            .find(|c| c.name == "Col_1#1")
+            .unwrap();
+        let b1 = saf
+            .curve_members
+            .iter()
+            .find(|c| c.name == "Beam_S#1")
+            .unwrap();
+        let b2 = saf
+            .curve_members
+            .iter()
+            .find(|c| c.name == "Beam_S#2")
+            .unwrap();
+        assert_eq!(c1_bot.end_node, b1.end_node);
+        assert_eq!(c1_bot.end_node, b2.begin_node);
     }
 }

@@ -360,3 +360,30 @@ tier = "P1"
 status = "shipped"
 command = "web/viewer/index.html (3D Pick + 2D Plan/Section SVG + Live FEA)"
 test = "xtask::check_wasm_non_stub"
+
+[[feature]]
+id = "STRUCT-006"
+area = "Structure"
+name = "Automatic SAF Intermediate Column/Beam Node Splitting & Collinear Surface Boundary Conformance"
+tier = "P1"
+status = "shipped"
+command = "saf|fea"
+test = "revcraft_formats::saf::tests::saf_splits_continuous_multi_story_columns_and_multi_bay_beams"
+
+[[feature]]
+id = "STRUCT-007"
+area = "Structure"
+name = "Sparse RCM Skyline LDL^T Solver & 18x18 Flat-Shell (CST + Batoz DKT) Slab/Shear-Wall Plate FEA"
+tier = "P1"
+status = "shipped"
+command = "fea --udl-kn-m 25 --slab-kpa 5 --format md|json"
+test = "revcraft_formats::fea::tests::dkt_cst_shell_simply_supported_square_plate_matches_navier_benchmark"
+
+[[feature]]
+id = "FMT-007"
+area = "Formats"
+name = "Clean-Room .rvt ElemTable (12/28/40B Strides), Formats/Latest, Global/History MS-DTYP GUIDs, Partitions GStep & RFC 1950 Zlib"
+tier = "P1"
+status = "shipped"
+command = "rvt-inspect <file.rvt|.rfa>"
+test = "revcraft_formats::rvt_cfb::tests::rvt_decodes_elem_table_strides_zlib_formats_history_and_gsteps"

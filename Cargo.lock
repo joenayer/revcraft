@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-bim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "revcraft-geom",
  "serde",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "revcraft-bim",
  "revcraft-engine",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "revcraft-bim",
  "revcraft-formats",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-formats"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "revcraft-bim",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-geom"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-lang"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "revcraft-bim",
  "revcraft-engine",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "revcraft-bim",
  "revcraft-engine",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "revcraft-wasm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "revcraft-bim",
  "revcraft-engine",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
 ]

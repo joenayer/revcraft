@@ -1,9 +1,12 @@
 //! Clean-room Microsoft OLE2 / Compound File Binary ([MS-CFB]) parser for
 //! Autodesk Revit `.rvt` / `.rfa` files (read-only inspection).
 //! Extracts directory inventory, `BasicFileInfo`, `RevitPreview4.0` PNG,
-//! `TransmissionData`, `PartAtom`, `Global/ElemTable`, and truncated-gzip streams.
+//! `TransmissionData`, `PartAtom`, `Formats/Latest`, `Global/ElemTable` (12/28/40-byte strides),
+//! `Global/PartitionTable`, `Global/History` (mixed-endian episode GUIDs),
+//! `Partitions/*` (`GStep` + 2024+ bounding boxes), RFC 1950 zlib + truncated-gzip streams,
+//! and per-stream semantic coverage grading.
 
-use flate2::read::DeflateDecoder;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -26,6 +29,56 @@ pub enum RvtCfbError {
     CorruptedStream,
     #[error("deflate decompression failed: {0}")]
     Decompress(String),
+    #[error("compressed stream exceeded safety limit of {0} bytes")]
+    StreamTooLarge(usize),
+}
+
+/// Detected `Global/ElemTable` record stride across Revit format generations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ElemTableStride {
+    /// 12-byte compact/family element table records.
+    Compact12,
+    /// 28-byte pre-2024 project element table records (`i32` ID + trailing `u32` owner/partition ref).
+    Legacy28,
+    /// 40-byte Revit 2024+ project element table records (`i64` ElementId + trailing `u32` ref).
+    Revit2024Plus40,
+    /// Unrecognized or empty stride.
+    Unknown(usize),
+}
+
+/// Decoded `Global/ElemTable` summary with stride classification and owner/partition edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElemTableSummary {
+    pub version: u8,
+    pub record_count: usize,
+    pub stride: ElemTableStride,
+    pub sample_ids: Vec<i64>,
+    pub owner_edges: Vec<(i64, u32)>,
+}
+
+/// Clean-room class schema entry extracted from `Formats/Latest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatsClassEntry {
+    pub class_name: String,
+    pub parent_class: Option<String>,
+}
+
+/// Semantic decoding depth per Revit stream class (never byte-percentage weighted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamCoverageGrade {
+    Full,
+    Partial,
+    Detected,
+    None,
+}
+
+/// Per-stream semantic coverage report row for clean-room RVT forensics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCoverageEntry {
+    pub stream_class: String,
+    pub present: bool,
+    pub grade: StreamCoverageGrade,
+    pub detail: String,
 }
 
 /// Decoded Revit 2024+ `Partitions/*` element record header + bounding box (feet).
@@ -119,6 +172,11 @@ pub struct RvtInspection {
     pub preview_png_bytes: usize,
     pub elem_table_count: Option<usize>,
     pub elem_table_sample_ids: Vec<i64>,
+    pub elem_table_summary: Option<ElemTableSummary>,
+    pub formats_latest_classes: Vec<FormatsClassEntry>,
+    pub partition_table_names: Vec<String>,
+    pub history_episode_guids: Vec<String>,
+    pub sample_unique_ids: Vec<String>,
     pub has_part_atom: bool,
     pub part_atom_types: Vec<String>,
     pub family_summary: FamilyGeometrySummary,
@@ -126,7 +184,9 @@ pub struct RvtInspection {
     pub has_transmission_data: bool,
     pub partition_streams: usize,
     pub partition_gzip_members: usize,
+    pub partition_gstep_count: usize,
     pub partition_elements_sample: Vec<PartitionElementRecord>,
+    pub stream_coverage: Vec<StreamCoverageEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,12 +319,20 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
     let mut preview_png_bytes = 0usize;
     let mut elem_table_count = None;
     let mut elem_table_sample_ids = Vec::new();
+    let mut elem_table_summary: Option<ElemTableSummary> = None;
+    let mut has_formats_latest = false;
+    let mut formats_latest_classes = Vec::new();
+    let mut has_partition_table = false;
+    let mut partition_table_names = Vec::new();
+    let mut has_history_stream = false;
+    let mut history_episode_guids = Vec::new();
     let mut has_part_atom = false;
     let mut part_atom_types = Vec::new();
     let mut part_atom_raw: Option<Vec<u8>> = None;
     let mut has_transmission_data = false;
     let mut partition_streams = 0usize;
     let mut partition_gzip_members = 0usize;
+    let mut partition_gstep_count = 0usize;
     let mut partition_elements_sample = Vec::new();
 
     for (path, &idx) in &path_map {
@@ -301,17 +369,28 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
                 part_atom_raw = Some(bytes);
             } else if path.eq_ignore_ascii_case("TransmissionData") {
                 has_transmission_data = true;
+            } else if path.eq_ignore_ascii_case("Formats/Latest") {
+                has_formats_latest = true;
+                formats_latest_classes = parse_formats_latest(&bytes, 256);
             } else if path.eq_ignore_ascii_case("Global/ElemTable") {
                 let depaged = strip_revit_pages(&bytes);
                 let raw = maybe_inflate_revit_stream(&depaged).unwrap_or(depaged);
-                if let Some((cnt, ids)) = parse_elem_table(&raw) {
-                    elem_table_count = Some(cnt);
-                    elem_table_sample_ids = ids;
+                if let Some(summary) = parse_elem_table_detailed(&raw) {
+                    elem_table_count = Some(summary.record_count);
+                    elem_table_sample_ids = summary.sample_ids.clone();
+                    elem_table_summary = Some(summary);
                 }
+            } else if path.eq_ignore_ascii_case("Global/PartitionTable") {
+                has_partition_table = true;
+                partition_table_names = parse_partition_table(&bytes);
+            } else if path.eq_ignore_ascii_case("Global/History") {
+                has_history_stream = true;
+                history_episode_guids = parse_history_episodes(&bytes, 64);
             } else if path.starts_with("Partitions/") || path.starts_with("partitions/") {
                 partition_streams += 1;
-                let (members, recs) = decode_partition_stream(&bytes, 16);
+                let (members, gsteps, recs) = decode_partition_stream_with_gsteps(&bytes, 16);
                 partition_gzip_members += members;
+                partition_gstep_count += gsteps;
                 if partition_elements_sample.len() < 16 {
                     let take = 16 - partition_elements_sample.len();
                     partition_elements_sample.extend(recs.into_iter().take(take));
@@ -327,6 +406,35 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         &partition_elements_sample,
     );
     let rfa_geometry = decode_rfa_primitives(part_atom_raw.as_deref(), &partition_elements_sample);
+    let sample_unique_ids: Vec<String> = if let Some(ep) = history_episode_guids.first() {
+        elem_table_sample_ids
+            .iter()
+            .take(8)
+            .map(|&id| format_revit_unique_id(ep, id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let stream_coverage = build_stream_coverage(
+        !basic_file_info.is_empty(),
+        basic_file_info_details.format_year.is_some()
+            || basic_file_info_details.revit_build.is_some(),
+        has_preview_png,
+        has_part_atom,
+        &rfa_geometry,
+        has_transmission_data,
+        has_formats_latest,
+        formats_latest_classes.len(),
+        elem_table_summary.as_ref(),
+        has_partition_table,
+        partition_table_names.len(),
+        has_history_stream,
+        history_episode_guids.len(),
+        partition_streams,
+        partition_gzip_members,
+        partition_gstep_count,
+        partition_elements_sample.len(),
+    );
 
     Ok(RvtInspection {
         major_version,
@@ -339,6 +447,11 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         preview_png_bytes,
         elem_table_count,
         elem_table_sample_ids,
+        elem_table_summary,
+        formats_latest_classes,
+        partition_table_names,
+        history_episode_guids,
+        sample_unique_ids,
         has_part_atom,
         part_atom_types,
         family_summary,
@@ -346,7 +459,9 @@ pub fn inspect_rvt_bytes(data: &[u8]) -> Result<RvtInspection, RvtCfbError> {
         has_transmission_data,
         partition_streams,
         partition_gzip_members,
+        partition_gstep_count,
         partition_elements_sample,
+        stream_coverage,
     })
 }
 
@@ -463,72 +578,94 @@ pub fn strip_revit_pages(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Scans a `Partitions/*` stream (after stripping 353-byte page trailers) for gzip members,
-/// inflates each member with a bounded output cap, and decodes Revit 2024+ `u64` element records
-/// carrying `BuiltInCategory` and 6x`f64` bounding boxes (feet).
+/// Scans a `Partitions/*` stream (after stripping 353-byte page trailers) for gzip or RFC 1950
+/// zlib members, inflates each member with a bounded output cap, and decodes Revit 2024+ `u64`
+/// element records carrying `BuiltInCategory` and 6x`f64` bounding boxes (feet).
 pub fn decode_partition_stream(
     raw: &[u8],
     max_records: usize,
 ) -> (usize, Vec<PartitionElementRecord>) {
+    let (members, _gsteps, records) = decode_partition_stream_with_gsteps(raw, max_records);
+    (members, records)
+}
+
+/// Scans a `Partitions/*` stream for compressed members (truncated-gzip or RFC 1950 zlib),
+/// returning `(compressed_members, gstep_marker_count, element_records)`.
+pub fn decode_partition_stream_with_gsteps(
+    raw: &[u8],
+    max_records: usize,
+) -> (usize, usize, Vec<PartitionElementRecord>) {
     let depaged = strip_revit_pages(raw);
     let mut members = 0usize;
+    let mut gsteps = 0usize;
     let mut records = Vec::new();
     let mut i = 0usize;
 
-    const MAX_GZIP_MEMBERS: usize = 128;
-    while i + 10 < depaged.len() && members < MAX_GZIP_MEMBERS {
-        if depaged[i] == 0x1F && depaged[i + 1] == 0x8B && depaged[i + 2] == 0x08 {
-            if let Some(inflated) = inflate_gzip_member_bounded(&depaged[i..], 2 * 1024 * 1024) {
+    const MAX_MEMBERS: usize = 128;
+    const MAX_MEMBER_BYTES: usize = 2 * 1024 * 1024;
+    while i + 2 < depaged.len() && members < MAX_MEMBERS {
+        if i + 10 < depaged.len()
+            && depaged[i] == 0x1F
+            && depaged[i + 1] == 0x8B
+            && depaged[i + 2] == 0x08
+        {
+            if let Some(inflated) = inflate_gzip_member_bounded(&depaged[i..], MAX_MEMBER_BYTES) {
                 members += 1;
+                gsteps = gsteps.saturating_add(count_gstep_markers(&inflated));
                 if records.len() < max_records {
                     extract_2024_records(&inflated, max_records - records.len(), &mut records);
                 }
             }
             i += 10;
+        } else if is_rfc1950_zlib_header(&depaged[i..]) {
+            if let Ok(inflated) = inflate_zlib_bounded(&depaged[i..], MAX_MEMBER_BYTES)
+                && !inflated.is_empty()
+            {
+                members += 1;
+                gsteps = gsteps.saturating_add(count_gstep_markers(&inflated));
+                if records.len() < max_records {
+                    extract_2024_records(&inflated, max_records - records.len(), &mut records);
+                }
+                i += 6;
+                continue;
+            }
+            i += 1;
         } else {
             i += 1;
         }
     }
-    (members, records)
+    if members == 0 && !depaged.is_empty() {
+        gsteps = count_gstep_markers(&depaged);
+        extract_2024_records(&depaged, max_records, &mut records);
+    }
+    (members, gsteps, records)
+}
+
+/// Counts clean-room `GStep` / `GNode` / `GElem` geometry-step markers in a partition payload
+/// (both ASCII and UTF-16LE encodings).
+pub fn count_gstep_markers(buf: &[u8]) -> usize {
+    let mut count = 0usize;
+    for needle in [
+        b"GStep".as_slice(),
+        b"GNode".as_slice(),
+        b"GElem".as_slice(),
+    ] {
+        count = count.saturating_add(buf.windows(needle.len()).filter(|w| *w == needle).count());
+    }
+    const UTF16_GSTEP: [u8; 10] = [b'G', 0, b'S', 0, b't', 0, b'e', 0, b'p', 0];
+    count = count.saturating_add(
+        buf.windows(UTF16_GSTEP.len())
+            .filter(|w| *w == UTF16_GSTEP)
+            .count(),
+    );
+    count
 }
 
 fn inflate_gzip_member_bounded(slice: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    if slice.len() <= 10 {
+    if slice.len() <= 10 || slice[0] != 0x1F || slice[1] != 0x8B || slice[2] != 0x08 {
         return None;
     }
-    let flg = slice[3];
-    let mut pos = 10usize;
-    if (flg & 0x04) != 0 {
-        // FEXTRA
-        if pos + 2 > slice.len() {
-            return None;
-        }
-        let xlen = u16::from_le_bytes([slice[pos], slice[pos + 1]]) as usize;
-        pos = pos.saturating_add(2 + xlen);
-    }
-    if (flg & 0x08) != 0 {
-        // FNAME
-        while pos < slice.len() && slice[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    if (flg & 0x10) != 0 {
-        // FCOMMENT
-        while pos < slice.len() && slice[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    if (flg & 0x02) != 0 {
-        pos += 2; // FHCRC
-    }
-    if pos >= slice.len() {
-        return None;
-    }
-    let mut dec = DeflateDecoder::new(&slice[pos..]).take(max_bytes as u64);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out).ok()?;
+    let out = inflate_bounded_revit_stream(slice, max_bytes).ok()?;
     if out.is_empty() { None } else { Some(out) }
 }
 
@@ -602,19 +739,92 @@ pub fn parse_part_atom_types(bytes: &[u8]) -> Vec<String> {
     types
 }
 
-/// Decompresses a Revit truncated-gzip stream (10-byte gzip header + raw DEFLATE) if present,
-/// strictly bounded to 32 MiB to prevent decompression bombs.
-pub fn maybe_inflate_revit_stream(bytes: &[u8]) -> Result<Vec<u8>, RvtCfbError> {
-    const MAX_INFLATE_BYTES: u64 = 32 * 1024 * 1024;
+/// Returns true if `bytes` begins with a valid RFC 1950 zlib header (`CM == 8`, `CINFO <= 7`,
+/// `(CMF * 256 + FLG) % 31 == 0`, no preset dictionary).
+pub const fn is_rfc1950_zlib_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    let cmf = bytes[0];
+    let flg = bytes[1];
+    let cm = cmf & 0x0F;
+    let cinfo = cmf >> 4;
+    let fdict = (flg & 0x20) != 0;
+    cm == 8 && cinfo <= 7 && !fdict && ((cmf as u16) * 256 + (flg as u16)).is_multiple_of(31)
+}
+
+fn inflate_zlib_bounded(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, RvtCfbError> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut inner = ZlibDecoder::new(bytes);
+    let mut out = Vec::new();
+    (&mut inner)
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| RvtCfbError::Decompress(e.to_string()))?;
+    let consumed = inner.total_in().max(1) as usize;
+    if out.len() > max_bytes || (out.len() > 1024 * 1024 && out.len() / consumed > 100) {
+        return Err(RvtCfbError::StreamTooLarge(max_bytes));
+    }
+    Ok(out)
+}
+
+/// Decompresses a Revit truncated-gzip (`1F 8B 08 ...`) or RFC 1950 zlib stream with an explicit
+/// upper bound (`max_bytes`) and zip-bomb expansion-ratio guard using actual consumed bytes.
+pub fn inflate_bounded_revit_stream(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, RvtCfbError> {
     if bytes.len() > 10 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
-        let mut decoder = DeflateDecoder::new(&bytes[10..]).take(MAX_INFLATE_BYTES);
+        let flg = bytes[3];
+        let mut pos = 10usize;
+        if (flg & 0x04) != 0 {
+            if pos + 2 > bytes.len() {
+                return Err(RvtCfbError::CorruptedStream);
+            }
+            let xlen = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            pos = pos.saturating_add(2 + xlen);
+        }
+        if (flg & 0x08) != 0 {
+            while pos < bytes.len() && bytes[pos] != 0 {
+                pos = pos.saturating_add(1);
+            }
+            pos = pos.saturating_add(1);
+        }
+        if (flg & 0x10) != 0 {
+            while pos < bytes.len() && bytes[pos] != 0 {
+                pos = pos.saturating_add(1);
+            }
+            pos = pos.saturating_add(1);
+        }
+        if (flg & 0x02) != 0 {
+            pos = pos.saturating_add(2);
+        }
+        if pos >= bytes.len() {
+            return Err(RvtCfbError::CorruptedStream);
+        }
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut inner = DeflateDecoder::new(&bytes[pos..]);
         let mut out = Vec::new();
-        decoder
+        (&mut inner)
+            .take(limit)
             .read_to_end(&mut out)
             .map_err(|e| RvtCfbError::Decompress(e.to_string()))?;
+        let consumed = inner.total_in().max(1) as usize;
+        if out.len() > max_bytes || (out.len() > 1024 * 1024 && out.len() / consumed > 100) {
+            return Err(RvtCfbError::StreamTooLarge(max_bytes));
+        }
         return Ok(out);
     }
+    if is_rfc1950_zlib_header(bytes) {
+        return inflate_zlib_bounded(bytes, max_bytes);
+    }
     Ok(bytes.to_vec())
+}
+
+/// Decompresses a Revit truncated-gzip or RFC 1950 zlib stream if present,
+/// strictly bounded to 32 MiB to prevent decompression bombs.
+pub fn maybe_inflate_revit_stream(bytes: &[u8]) -> Result<Vec<u8>, RvtCfbError> {
+    inflate_bounded_revit_stream(bytes, 32 * 1024 * 1024)
 }
 
 /// Parses UTF-16LE `BasicFileInfo` `Key: Value` pairs.
@@ -649,32 +859,388 @@ pub fn extract_embedded_png(bytes: &[u8]) -> Option<&[u8]> {
         .map(|pos| &bytes[pos..])
 }
 
-/// Parses clean-room `Global/ElemTable` (6-byte header + 40-byte records with `i64` ElementId).
-pub fn parse_elem_table(bytes: &[u8]) -> Option<(usize, Vec<i64>)> {
+/// Formats a 16-byte Microsoft mixed-endian GUID ([MS-DTYP] §2.3.4.2):
+/// `Data1` (u32 LE), `Data2` (u16 LE), `Data3` (u16 LE), `Data4[0..8]` (big-endian).
+pub fn format_ms_guid(raw: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let d2 = u16::from_le_bytes([raw[4], raw[5]]);
+    let d3 = u16::from_le_bytes([raw[6], raw[7]]);
+    format!(
+        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+    )
+}
+
+/// Synthesizes a Revit `UniqueId` from a `Global/History` episode GUID and an `ElemTable`
+/// element ID (`<guid>-<8-hex>` for 32-bit non-negative IDs; full 64-bit / signed suffix
+/// without silent truncation for 64-bit or negative Revit 2024+ IDs).
+pub fn format_revit_unique_id(episode_guid: &str, element_id: i64) -> String {
+    if element_id < 0 {
+        format!("{episode_guid}-neg-{:016x}", element_id.unsigned_abs())
+    } else if element_id <= u32::MAX as i64 {
+        format!("{episode_guid}-{:08x}", element_id as u32)
+    } else {
+        format!("{episode_guid}-{:016x}", element_id as u64)
+    }
+}
+
+/// Parses clean-room `Global/ElemTable` with strict 12/28/40-byte stride detection
+/// (`payload_len % count == 0`), rejecting impossible record counts and empty-table misclassification.
+pub fn parse_elem_table_detailed(bytes: &[u8]) -> Option<ElemTableSummary> {
     if bytes.len() < 6 {
         return None;
     }
-    let count = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]).max(0) as usize;
-    let mut sample = Vec::new();
-    let mut off = 6usize;
-    for _ in 0..count.min(16) {
-        if off + 40 > bytes.len() {
+    let version = bytes[0];
+    let count = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+    let payload_len = bytes.len() - 6;
+    if count > 0 && count > payload_len / 12 {
+        return None;
+    }
+    let (stride_bytes, stride) = if count == 0 {
+        (0usize, ElemTableStride::Unknown(0))
+    } else if payload_len.is_multiple_of(count) {
+        let exact = payload_len / count;
+        let s = match exact {
+            12 => ElemTableStride::Compact12,
+            28 => ElemTableStride::Legacy28,
+            40 => ElemTableStride::Revit2024Plus40,
+            other => ElemTableStride::Unknown(other),
+        };
+        (exact, s)
+    } else {
+        let approx = payload_len / count;
+        (approx, ElemTableStride::Unknown(approx))
+    };
+
+    let mut sample_ids = Vec::new();
+    let mut owner_edges = Vec::new();
+    if matches!(
+        stride,
+        ElemTableStride::Compact12 | ElemTableStride::Legacy28 | ElemTableStride::Revit2024Plus40
+    ) {
+        let mut off = 6usize;
+        for _ in 0..count.min(32) {
+            if off + stride_bytes > bytes.len() {
+                break;
+            }
+            let (id, owner_ref) = match stride {
+                ElemTableStride::Revit2024Plus40 => {
+                    let id = i64::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                        bytes[off + 4],
+                        bytes[off + 5],
+                        bytes[off + 6],
+                        bytes[off + 7],
+                    ]);
+                    let owner = u32::from_le_bytes([
+                        bytes[off + 36],
+                        bytes[off + 37],
+                        bytes[off + 38],
+                        bytes[off + 39],
+                    ]);
+                    (id, owner)
+                }
+                ElemTableStride::Legacy28 => {
+                    let id = i32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]) as i64;
+                    let owner = u32::from_le_bytes([
+                        bytes[off + 24],
+                        bytes[off + 25],
+                        bytes[off + 26],
+                        bytes[off + 27],
+                    ]);
+                    (id, owner)
+                }
+                ElemTableStride::Compact12 => {
+                    let id = i32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]) as i64;
+                    let owner = u32::from_le_bytes([
+                        bytes[off + 8],
+                        bytes[off + 9],
+                        bytes[off + 10],
+                        bytes[off + 11],
+                    ]);
+                    (id, owner)
+                }
+                ElemTableStride::Unknown(_) => unreachable!(),
+            };
+            sample_ids.push(id);
+            if owner_ref != 0 && owner_ref != NOSTREAM {
+                owner_edges.push((id, owner_ref));
+            }
+            off += stride_bytes;
+        }
+    }
+
+    Some(ElemTableSummary {
+        version,
+        record_count: count,
+        stride,
+        sample_ids,
+        owner_edges,
+    })
+}
+
+/// Parses clean-room `Global/ElemTable` (6-byte header + 12/28/40-byte records).
+pub fn parse_elem_table(bytes: &[u8]) -> Option<(usize, Vec<i64>)> {
+    let summary = parse_elem_table_detailed(bytes)?;
+    Some((summary.record_count, summary.sample_ids))
+}
+
+/// Extracts class schema entries from `Formats/Latest` after depaging and bounded decompression.
+pub fn parse_formats_latest(raw: &[u8], max_classes: usize) -> Vec<FormatsClassEntry> {
+    let depaged = strip_revit_pages(raw);
+    let data = maybe_inflate_revit_stream(&depaged).unwrap_or(depaged);
+    let text = String::from_utf8_lossy(&data);
+    let mut classes = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    for line in text.lines() {
+        if classes.len() >= max_classes {
             break;
         }
-        let id = i64::from_le_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-            bytes[off + 4],
-            bytes[off + 5],
-            bytes[off + 6],
-            bytes[off + 7],
-        ]);
-        sample.push(id);
-        off += 40;
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("class ") {
+            let (name_part, parent_part) = match rest.split_once(':') {
+                Some((n, p)) => (
+                    n.trim(),
+                    Some(p.trim().to_string()).filter(|s| !s.is_empty()),
+                ),
+                None => (rest.trim(), None),
+            };
+            if is_valid_class_token(name_part) && seen.insert(name_part.to_string()) {
+                classes.push(FormatsClassEntry {
+                    class_name: name_part.to_string(),
+                    parent_class: parent_part,
+                });
+            }
+        }
     }
-    Some((count, sample))
+    classes
+}
+
+fn is_valid_class_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+}
+
+/// Extracts workset / partition names from `Global/PartitionTable` after depaging & inflation.
+pub fn parse_partition_table(raw: &[u8]) -> Vec<String> {
+    let depaged = strip_revit_pages(raw);
+    let data = maybe_inflate_revit_stream(&depaged).unwrap_or(depaged);
+    let text = String::from_utf8_lossy(&data);
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Workset:")
+            .or_else(|| trimmed.strip_prefix("Partition:"))
+        {
+            let name = rest.trim();
+            if !name.is_empty() && name.len() <= 128 && !names.contains(&name.to_string()) {
+                names.push(name.to_string());
+                if names.len() >= 256 {
+                    break;
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Extracts 16-byte Microsoft mixed-endian episode GUIDs from `Global/History`
+/// matching explicit `EPIS` 4-byte prefix markers.
+pub fn parse_history_episodes(raw: &[u8], max_episodes: usize) -> Vec<String> {
+    let depaged = strip_revit_pages(raw);
+    let data = maybe_inflate_revit_stream(&depaged).unwrap_or(depaged);
+    let mut guids = Vec::new();
+    let mut i = 0usize;
+    while i + 20 <= data.len() && guids.len() < max_episodes {
+        if &data[i..i + 4] == b"EPIS" {
+            let mut buf = [0u8; 16];
+            buf.copy_from_slice(&data[i + 4..i + 20]);
+            let g = format_ms_guid(&buf);
+            if !guids.contains(&g) {
+                guids.push(g);
+            }
+            i += 20;
+        } else {
+            i += 1;
+        }
+    }
+    guids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stream_coverage(
+    has_bfi: bool,
+    has_bfi_core_fields: bool,
+    has_preview: bool,
+    has_part_atom: bool,
+    rfa_geom: &RfaGeometryReport,
+    has_transmission: bool,
+    has_formats: bool,
+    formats_class_count: usize,
+    elem_table: Option<&ElemTableSummary>,
+    has_partition_table: bool,
+    partition_table_count: usize,
+    has_history: bool,
+    history_guid_count: usize,
+    partition_streams: usize,
+    partition_members: usize,
+    partition_gsteps: usize,
+    partition_records: usize,
+) -> Vec<StreamCoverageEntry> {
+    vec![
+        StreamCoverageEntry {
+            stream_class: "BasicFileInfo".into(),
+            present: has_bfi,
+            grade: if !has_bfi {
+                StreamCoverageGrade::None
+            } else if has_bfi_core_fields {
+                StreamCoverageGrade::Full
+            } else {
+                StreamCoverageGrade::Partial
+            },
+            detail: if !has_bfi {
+                "absent".into()
+            } else if has_bfi_core_fields {
+                "UTF-16LE metadata & format year/build decoded".into()
+            } else {
+                "UTF-16LE key-value lines decoded (missing format year/build)".into()
+            },
+        },
+        StreamCoverageEntry {
+            stream_class: "RevitPreview".into(),
+            present: has_preview,
+            grade: if has_preview {
+                StreamCoverageGrade::Full
+            } else {
+                StreamCoverageGrade::None
+            },
+            detail: if has_preview {
+                "embedded PNG extracted".into()
+            } else {
+                "absent".into()
+            },
+        },
+        StreamCoverageEntry {
+            stream_class: "PartAtom".into(),
+            present: has_part_atom,
+            grade: if !has_part_atom {
+                StreamCoverageGrade::None
+            } else if rfa_geom.exact_count > 0 {
+                StreamCoverageGrade::Full
+            } else {
+                StreamCoverageGrade::Partial
+            },
+            detail: if !has_part_atom {
+                "absent".into()
+            } else {
+                format!("{} exact solid primitive(s)", rfa_geom.exact_count)
+            },
+        },
+        StreamCoverageEntry {
+            stream_class: "TransmissionData".into(),
+            present: has_transmission,
+            grade: if has_transmission {
+                StreamCoverageGrade::Detected
+            } else {
+                StreamCoverageGrade::None
+            },
+            detail: if has_transmission {
+                "external link manifest present".into()
+            } else {
+                "absent".into()
+            },
+        },
+        StreamCoverageEntry {
+            stream_class: "Formats/Latest".into(),
+            present: has_formats,
+            grade: if !has_formats {
+                StreamCoverageGrade::None
+            } else if formats_class_count > 0 {
+                StreamCoverageGrade::Partial
+            } else {
+                StreamCoverageGrade::Detected
+            },
+            detail: format!("{formats_class_count} class schema(s) decoded"),
+        },
+        StreamCoverageEntry {
+            stream_class: "Global/ElemTable".into(),
+            present: elem_table.is_some(),
+            grade: match elem_table {
+                None => StreamCoverageGrade::None,
+                Some(s)
+                    if s.record_count > 0 && !matches!(s.stride, ElemTableStride::Unknown(_)) =>
+                {
+                    StreamCoverageGrade::Full
+                }
+                Some(_) => StreamCoverageGrade::Detected,
+            },
+            detail: match elem_table {
+                None => "absent".into(),
+                Some(s) => format!(
+                    "{} record(s), stride={:?}, {} owner edge(s)",
+                    s.record_count,
+                    s.stride,
+                    s.owner_edges.len()
+                ),
+            },
+        },
+        StreamCoverageEntry {
+            stream_class: "Global/PartitionTable".into(),
+            present: has_partition_table,
+            grade: if !has_partition_table {
+                StreamCoverageGrade::None
+            } else if partition_table_count > 0 {
+                StreamCoverageGrade::Full
+            } else {
+                StreamCoverageGrade::Detected
+            },
+            detail: format!("{partition_table_count} workset/partition name(s)"),
+        },
+        StreamCoverageEntry {
+            stream_class: "Global/History".into(),
+            present: has_history,
+            grade: if !has_history {
+                StreamCoverageGrade::None
+            } else if history_guid_count > 0 {
+                StreamCoverageGrade::Full
+            } else {
+                StreamCoverageGrade::Detected
+            },
+            detail: format!("{history_guid_count} episode GUID(s)"),
+        },
+        StreamCoverageEntry {
+            stream_class: "Partitions/*".into(),
+            present: partition_streams > 0,
+            grade: if partition_streams == 0 {
+                StreamCoverageGrade::None
+            } else if partition_records > 0 || partition_gsteps > 0 {
+                StreamCoverageGrade::Partial
+            } else {
+                StreamCoverageGrade::Detected
+            },
+            detail: format!(
+                "{partition_streams} stream(s), {partition_members} compressed member(s), {partition_gsteps} GStep marker(s), {partition_records} element record(s)"
+            ),
+        },
+    ]
 }
 
 fn walk_tree(
@@ -1273,5 +1839,129 @@ mod tests {
             inspect_rvt_bytes(b"not a revit file"),
             Err(RvtCfbError::InvalidMagic)
         ));
+    }
+
+    #[test]
+    fn rvt_decodes_elem_table_strides_zlib_formats_history_and_gsteps() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        // 1. 40-byte Revit 2024+ ElemTable (2 records, with owner edges) + RFC 1950 zlib + 65,249-byte page trailer
+        let mut et40 = vec![0u8; 6 + 2 * 40];
+        et40[0] = 0x10;
+        et40[1] = 0x05;
+        et40[2..6].copy_from_slice(&2u32.to_le_bytes());
+        et40[6..14].copy_from_slice(&100_001i64.to_le_bytes());
+        et40[6 + 36..6 + 40].copy_from_slice(&42u32.to_le_bytes());
+        et40[46..54].copy_from_slice(&100_002i64.to_le_bytes());
+        et40[46 + 36..46 + 40].copy_from_slice(&43u32.to_le_bytes());
+
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&et40).unwrap();
+        let et40_zlib = z.finish().unwrap();
+        assert!(is_rfc1950_zlib_header(&et40_zlib));
+        let inflated = maybe_inflate_revit_stream(&et40_zlib).unwrap();
+        let summary40 = parse_elem_table_detailed(&inflated).unwrap();
+        assert_eq!(summary40.stride, ElemTableStride::Revit2024Plus40);
+        assert_eq!(summary40.record_count, 2);
+        assert_eq!(summary40.sample_ids, vec![100_001, 100_002]);
+        assert_eq!(summary40.owner_edges, vec![(100_001, 42), (100_002, 43)]);
+
+        // 2. 28-byte pre-2024 Legacy ElemTable + 12-byte Compact ElemTable
+        let mut et28 = vec![0u8; 6 + 28];
+        et28[2..6].copy_from_slice(&1u32.to_le_bytes());
+        et28[6..10].copy_from_slice(&55_001i32.to_le_bytes());
+        et28[6 + 24..6 + 28].copy_from_slice(&7u32.to_le_bytes());
+        let summary28 = parse_elem_table_detailed(&et28).unwrap();
+        assert_eq!(summary28.stride, ElemTableStride::Legacy28);
+        assert_eq!(summary28.sample_ids, vec![55_001]);
+        assert_eq!(summary28.owner_edges, vec![(55_001, 7)]);
+
+        let mut et12 = vec![0u8; 6 + 12];
+        et12[2..6].copy_from_slice(&1u32.to_le_bytes());
+        et12[6..10].copy_from_slice(&9_001i32.to_le_bytes());
+        et12[6 + 8..6 + 12].copy_from_slice(&3u32.to_le_bytes());
+        let summary12 = parse_elem_table_detailed(&et12).unwrap();
+        assert_eq!(summary12.stride, ElemTableStride::Compact12);
+        assert_eq!(summary12.owner_edges, vec![(9_001, 3)]);
+
+        // 3. 65,249-byte checksum-page stripping
+        let mut paged = vec![0xAAu8; REVIT_PAGE_PAYLOAD];
+        paged.extend_from_slice(&vec![0xFFu8; REVIT_PAGE_TOTAL - REVIT_PAGE_PAYLOAD]);
+        paged.extend_from_slice(b"TAIL");
+        let stripped = strip_revit_pages(&paged);
+        assert_eq!(stripped.len(), REVIT_PAGE_PAYLOAD + 4);
+        assert_eq!(&stripped[REVIT_PAGE_PAYLOAD..], b"TAIL");
+
+        // 4. Formats/Latest zlib-compressed class schema inventory
+        let mut fz = ZlibEncoder::new(Vec::new(), Compression::default());
+        fz.write_all(b"class Wall : HostObject\nclass FamilyInstance : Instance\n")
+            .unwrap();
+        let classes = parse_formats_latest(&fz.finish().unwrap(), 32);
+        assert_eq!(classes.len(), 2);
+        assert_eq!(classes[0].class_name, "Wall");
+        assert_eq!(classes[0].parent_class.as_deref(), Some("HostObject"));
+
+        // 5. Global/PartitionTable workset names
+        let worksets = parse_partition_table(b"Workset: Structural Framing\nPartition: Core\n");
+        assert_eq!(worksets, vec!["Structural Framing", "Core"]);
+
+        // 6. Global/History mixed-endian MS-DTYP GUID + UniqueId synthesis
+        let raw_guid: [u8; 16] = [
+            0x78, 0x56, 0x34, 0x12, // Data1 LE = 12345678
+            0x34, 0x12, // Data2 LE = 1234
+            0x78, 0x56, // Data3 LE = 5678
+            0x9A, 0xBC, // Data4[0..2] BE
+            0xDE, 0xF0, 0x12, 0x34, 0x56, 0x78,
+        ];
+        let mut hist = b"EPIS".to_vec();
+        hist.extend_from_slice(&raw_guid);
+        let episodes = parse_history_episodes(&hist, 8);
+        assert_eq!(episodes, vec!["12345678-1234-5678-9abc-def012345678"]);
+        assert_eq!(
+            format_revit_unique_id(&episodes[0], 0x0001_86A1),
+            "12345678-1234-5678-9abc-def012345678-000186a1"
+        );
+
+        // 7. Partitions/* zlib + GStep marker counting
+        let mut pz = ZlibEncoder::new(Vec::new(), Compression::default());
+        pz.write_all(b"header GStep_Extrusion GNode_Solid GElem_Wall footer")
+            .unwrap();
+        let (members, gsteps, _recs) =
+            decode_partition_stream_with_gsteps(&pz.finish().unwrap(), 8);
+        assert_eq!(members, 1);
+        assert_eq!(gsteps, 3);
+
+        // 8. Zip-bomb safety cap enforcement (including trailing-bytes padding bypass check)
+        let mut bomb = ZlibEncoder::new(Vec::new(), Compression::best());
+        bomb.write_all(&vec![0u8; 8192]).unwrap();
+        let mut bomb_bytes = bomb.finish().unwrap();
+        bomb_bytes.extend_from_slice(&vec![0xCCu8; 64 * 1024]);
+        assert!(matches!(
+            inflate_bounded_revit_stream(&bomb_bytes, 1024),
+            Err(RvtCfbError::StreamTooLarge(1024))
+        ));
+
+        // 9. Strict ElemTable validation + lossless 64-bit/negative UniqueId formatting
+        let empty_et = [0x10u8, 0x05, 0, 0, 0, 0];
+        let empty_summary = parse_elem_table_detailed(&empty_et).unwrap();
+        assert_eq!(empty_summary.stride, ElemTableStride::Unknown(0));
+        let impossible_et = [0x10u8, 0x05, 0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0];
+        assert!(parse_elem_table_detailed(&impossible_et).is_none());
+        let mut bad_stride_et = vec![0u8; 6 + 30];
+        bad_stride_et[2..6].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_elem_table_detailed(&bad_stride_et).unwrap().stride,
+            ElemTableStride::Unknown(30)
+        );
+        assert_eq!(
+            format_revit_unique_id(&episodes[0], -1),
+            "12345678-1234-5678-9abc-def012345678-neg-0000000000000001"
+        );
+        assert_eq!(
+            format_revit_unique_id(&episodes[0], 0x1_0000_0005),
+            "12345678-1234-5678-9abc-def012345678-0000000100000005"
+        );
     }
 }

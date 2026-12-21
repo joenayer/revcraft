@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0] - 2026-12-21
+### Added
+- **Automatic SAF Intermediate Node Splitting (`revcraft_formats::saf`)**: 3-pass intersection & subdivision engine (`split_curve_members_and_surfaces`) that detects interior 3D member-member crossings, deterministically splits continuous multi-story columns and multi-bay beams (`Name#1`, `Name#2`, deterministic `SPLIT:...` UUIDs), and inserts collinear interior nodes along `SafSurfaceMember` edges so multi-story models (including `examples/two_story_office.rcp`) solve out of the box.
+- **Sparse RCM Skyline `LDL^T` Solver & 2D/3D Flat-Shell Plate/Shear-Wall FEA (`revcraft_formats::fea`)**: Replaced dense $O(n^2)$ matrix assembly with Reverse Cuthill-McKee (RCM) node reordering + Bathe `COLSOL` in-place `LDL^T` skyline factorization (`MAX_SOLVER_DOFS` = `12_000` native / `4_800` wasm32) and 18×18 flat-shell elements (`CST` membrane + 3-point Hammer Batoz `DKT` bending + zero-rigid-body-mode drilling DOF), ear-clipping polygon triangulation, `--slab-kpa` CLI support, and Navier square-plate verification (`< 3%` error on 8×8 mesh).
+- **Clean-Room Binary `.rvt` Stream Forensics (`revcraft_formats::rvt_cfb`)**: Added RFC 1950 zlib + truncated-gzip bounded decompression with `total_in()` zip-bomb cap (`RvtCfbError::StreamTooLarge`), strict `Global/ElemTable` 12/28/40-byte stride detection + owner/partition edges, clean-room text-line `Formats/Latest` class schema & `Global/PartitionTable` workset extraction, `EPIS`-prefixed `Global/History` MS-DTYP mixed-endian episode GUIDs + lossless `UniqueId` synthesis, `Partitions/*` `GStep`/`GNode`/`GElem` marker counting, and semantic per-stream coverage grading (`Full`/`Partial`/`Detected`/`None`).
+- **2 New Repo-Local Domain Skills (23 Total)**: Authored `.agents/skills/fea-structural-solver/SKILL.md` and `.agents/skills/rvt-binary-forensics/SKILL.md`, indexed in `.agents/skills/README.md` and `AGENTS.md`.
+
 ## [0.5.0] - 2026-12-21
 ### Added
 - **Direct-Stiffness 3D Matrix FEA Solver & Automated ULS Rebar Detailing (`revcraft_formats::fea`)**: Pure-Rust 12×12 Euler-Bernoulli 3D frame element stiffness matrix, 3D direction-cosine transformation, consistent gravity/UDL nodal load vectors, Dirichlet boundary-condition partitioning, partial-pivoting linear solver with singularity guard, nodal displacements, support reactions, member end/midspan envelopes (`N, Vy, Vz, T, My, Mz`), and automated Eurocode 2 (EN 1992-1-1) + ACI 318-19 discrete rebar & stirrup callouts (`revcraft fea`, MCP `inspect(fea=...)`, WASM `eval_fea_json`).

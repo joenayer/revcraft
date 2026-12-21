@@ -1,24 +1,31 @@
-//! Pure-Rust Direct-Stiffness 3D Frame Matrix FEA Solver & Automated ULS Rebar Detailing.
+//! Pure-Rust Direct-Stiffness 3D Frame + Flat-Shell Matrix FEA Solver & Automated ULS Rebar Detailing.
 //!
 //! Operates directly on `SafModel` (Nemetschek SAF v2.1.0):
 //! - 12×12 Euler-Bernoulli 3D frame element stiffness matrix (`[u, v, w, rx, ry, rz]` × 2 nodes)
-//! - Exact 3D local-to-global orthogonal transformation with vertical-column local-axis convention
-//! - Consistent equivalent nodal load vectors for member self-weight & factored gravity UDL
-//! - Exact Dirichlet boundary-condition partitioning (`SafPointSupport`) + partial-pivoting linear solver
-//! - Nodal displacements, support reactions, member end forces (`N, Vy, Vz, T, My, Mz`) & midspan envelopes
+//! - 18×18 3D flat shell element (`CST` membrane + `DKT` plate bending + stabilized drilling DOF)
+//!   for `SafSurfaceMember` slabs & shear walls with ear-clipping triangulation
+//! - Reverse Cuthill-McKee (RCM) node renumbering + flat-array symmetric Skyline (`LDL^T`) solver
+//!   with zero $O(n^2)$ dense allocation and scale-relative pivot singularity guard
+//! - Consistent equivalent nodal load vectors for member/surface self-weight & factored gravity UDL
+//! - Element-by-element support reaction recovery (`R = Σ(K_e u_e - f_e)`)
 //! - Automated ULS longitudinal bar & shear stirrup detailing under Eurocode 2 (EN 1992-1-1) and ACI 318-19
 
-use crate::saf::{SafCrossSection, SafCurveMember, SafMaterial, SafModel};
+use crate::saf::{SafCrossSection, SafCurveMember, SafMaterial, SafModel, SafSurfaceMember};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 const GRAVITY_M_S2: f64 = 9.806_65;
 const SINGULAR_PIVOT_REL_TOL: f64 = 1e-12;
+const DRILLING_STAB_ALPHA: f64 = 1e-3;
 #[cfg(target_arch = "wasm32")]
-const MAX_SOLVER_DOFS: usize = 1_200;
+const MAX_SOLVER_DOFS: usize = 4_800;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_SOLVER_DOFS: usize = 3_600;
+const MAX_SOLVER_DOFS: usize = 12_000;
+#[cfg(target_arch = "wasm32")]
+const MAX_SKYLINE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SKYLINE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodalLoad {
@@ -35,6 +42,8 @@ pub struct FeaLoadOptions {
     pub beam_udl_kn_m: f64,
     /// Self-weight load factor (e.g. `1.35` for EC2 ULS, `1.2` for ACI 318, `0.0` to disable).
     pub self_weight_factor: f64,
+    /// Optional uniform gravity pressure applied downward (`-Z`) on horizontal `Plate` slabs (kPa = kN/m²).
+    pub slab_pressure_kpa: f64,
     /// Optional point loads applied directly at named SAF nodes.
     pub nodal_loads: Vec<NodalLoad>,
 }
@@ -44,6 +53,7 @@ impl Default for FeaLoadOptions {
         Self {
             beam_udl_kn_m: 25.0,
             self_weight_factor: 1.35,
+            slab_pressure_kpa: 0.0,
             nodal_loads: Vec::new(),
         }
     }
@@ -101,11 +111,27 @@ pub struct MemberFeaResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceFeaResult {
+    pub surface: String,
+    pub member_type: String,
+    pub thickness_mm: f64,
+    pub triangle_count: usize,
+    pub max_deflection_mm: f64,
+    pub max_moment_kn_m_per_m: f64,
+    pub max_membrane_shear_kn_per_m: f64,
+    pub max_von_mises_mpa: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeaReport {
+    pub solver_kind: String,
     pub node_count: usize,
     pub member_count: usize,
+    pub surface_count: usize,
     pub total_dofs: usize,
     pub free_dofs: usize,
+    pub skyline_nnz: usize,
+    pub skyline_avg_bandwidth: f64,
     pub beam_udl_kn_m: f64,
     pub self_weight_factor: f64,
     pub max_displacement_mm: f64,
@@ -114,6 +140,7 @@ pub struct FeaReport {
     pub displacements: Vec<NodeDisplacement>,
     pub reactions: Vec<SupportReaction>,
     pub members: Vec<MemberFeaResult>,
+    pub surfaces: Vec<SurfaceFeaResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,11 +156,14 @@ pub enum FeaError {
 impl std::fmt::Display for FeaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyModel => write!(f, "SAF model has no 1D curve members or nodes to solve"),
+            Self::EmptyModel => write!(
+                f,
+                "SAF model has no 1D curve or 2D surface members to solve"
+            ),
             Self::TooManyDofs(n) => {
                 write!(
                     f,
-                    "model has {n} DOFs exceeding dense solver cap ({MAX_SOLVER_DOFS})"
+                    "model has {n} DOFs exceeding skyline solver cap ({MAX_SOLVER_DOFS})"
                 )
             }
             Self::InvalidInput(msg) => write!(f, "invalid FEA input: {msg}"),
@@ -149,15 +179,20 @@ impl std::fmt::Display for FeaError {
 
 impl std::error::Error for FeaError {}
 
-/// Solves a 3D frame `SafModel` via direct-stiffness matrix FEA and computes automated
-/// Eurocode 2 (EN 1992-1-1) and ACI 318-19 ULS rebar detailing for every 1D member.
+/// Solves a 3D frame + flat-shell `SafModel` via RCM-ordered symmetric Skyline (`LDL^T`) FEA
+/// and computes automated Eurocode 2 (EN 1992-1-1) & ACI 318-19 ULS rebar detailing.
 pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport, FeaError> {
-    if saf.point_connections.is_empty() || saf.curve_members.is_empty() {
+    if saf.point_connections.is_empty()
+        || (saf.curve_members.is_empty() && saf.surface_members.is_empty())
+    {
         return Err(FeaError::EmptyModel);
     }
-    if !opts.beam_udl_kn_m.is_finite() || !opts.self_weight_factor.is_finite() {
+    if !opts.beam_udl_kn_m.is_finite()
+        || !opts.self_weight_factor.is_finite()
+        || !opts.slab_pressure_kpa.is_finite()
+    {
         return Err(FeaError::InvalidInput(
-            "beam_udl_kn_m and self_weight_factor must be finite".into(),
+            "beam_udl_kn_m, self_weight_factor, and slab_pressure_kpa must be finite".into(),
         ));
     }
     if opts.self_weight_factor < 0.0 {
@@ -184,8 +219,8 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
     let mat_map: BTreeMap<&str, &SafMaterial> =
         saf.materials.iter().map(|m| (m.name.as_str(), m)).collect();
 
-    let mut k_global = vec![0.0_f64; total_dofs * total_dofs];
     let mut f_global = vec![0.0_f64; total_dofs];
+    let mut adj_edges: Vec<(usize, usize)> = Vec::new();
 
     struct ElemCache<'a> {
         member: &'a SafCurveMember,
@@ -196,6 +231,7 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         length_m: f64,
         rot: [[f64; 3]; 3],
         k_local: [[f64; 12]; 12],
+        k_global: [[f64; 12]; 12],
         f_eq_local: [f64; 12],
         wz_local_n_m: f64,
     }
@@ -269,10 +305,8 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         let dofs = element_dof_map(i_node, j_node);
         for a in 0..12 {
             f_global[dofs[a]] += f_eq_global[a];
-            for b in 0..12 {
-                k_global[dofs[a] * total_dofs + dofs[b]] += k_elem_global[a][b];
-            }
         }
+        adj_edges.push((i_node, j_node));
 
         elems.push(ElemCache {
             member: m,
@@ -283,9 +317,96 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
             length_m: len,
             rot,
             k_local,
+            k_global: k_elem_global,
             f_eq_local,
             wz_local_n_m: w_local[2],
         });
+    }
+
+    // 2D/3D Flat Shell elements (CST membrane + DKT bending + stabilized drilling DOF)
+    struct ShellTriCache {
+        surface_idx: usize,
+        nodes: [usize; 3],
+        local_x: [f64; 3],
+        local_y: [f64; 3],
+        rot: [[f64; 3]; 3],
+        e_pa: f64,
+        nu: f64,
+        t_m: f64,
+        k_global: [[f64; 18]; 18],
+    }
+    let mut shell_tris: Vec<ShellTriCache> = Vec::new();
+    let mut surface_meta: Vec<(&SafSurfaceMember, f64, usize)> = Vec::new();
+
+    for (s_idx, surf) in saf.surface_members.iter().enumerate() {
+        let thickness_mm = surf
+            .thickness_mm
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(200.0);
+        let t_m = thickness_mm * 1e-3;
+        let mat = mat_map
+            .get(surf.material.as_str())
+            .copied()
+            .or_else(|| saf.materials.first())
+            .ok_or_else(|| FeaError::MissingReference(format!("material {}", surf.material)))?;
+        let e_pa = mat.e_modulus_mpa * 1e6;
+        let nu = mat.poisson.clamp(0.0, 0.45);
+        if !(e_pa.is_finite() && e_pa > 0.0) {
+            return Err(FeaError::InvalidInput(format!(
+                "non-positive stiffness on surface {}",
+                surf.name
+            )));
+        }
+
+        let mut poly_nodes: Vec<(usize, [f64; 3])> = Vec::with_capacity(surf.nodes.len());
+        for n_name in &surf.nodes {
+            if let Some(&ni) = node_idx.get(n_name.as_str()) {
+                let p = &saf.point_connections[ni];
+                poly_nodes.push((ni, [p.x_m, p.y_m, p.z_m]));
+            }
+        }
+        let Some((rot, tris)) = triangulate_surface_polygon(&poly_nodes) else {
+            surface_meta.push((surf, thickness_mm, 0));
+            continue;
+        };
+
+        let is_plate = surf.member_type.eq_ignore_ascii_case("Plate");
+        let pressure_n_m2 = mat.unit_mass_kg_m3 * t_m * GRAVITY_M_S2 * opts.self_weight_factor
+            + if is_plate {
+                opts.slab_pressure_kpa * 1_000.0
+            } else {
+                0.0
+            };
+
+        let mut tri_count = 0usize;
+        for (n_tri, lx, ly, area) in tris {
+            let k_local = local_shell_stiffness_18x18(lx, ly, e_pa, nu, t_m);
+            let k_global = transform_shell_stiffness_to_global(&k_local, &rot);
+            // Area-lumped gravity / pressure nodal load in global -Z
+            let fz_per_node = -pressure_n_m2 * area / 3.0;
+            for &ni in &n_tri {
+                f_global[ni * 6 + 2] += fz_per_node;
+            }
+            adj_edges.push((n_tri[0], n_tri[1]));
+            adj_edges.push((n_tri[1], n_tri[2]));
+            adj_edges.push((n_tri[2], n_tri[0]));
+            shell_tris.push(ShellTriCache {
+                surface_idx: s_idx,
+                nodes: n_tri,
+                local_x: lx,
+                local_y: ly,
+                rot,
+                e_pa,
+                nu,
+                t_m,
+                k_global,
+            });
+            tri_count += 1;
+        }
+        surface_meta.push((surf, thickness_mm, tri_count));
     }
 
     // Apply explicit nodal point loads
@@ -322,29 +443,148 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         }
     }
 
-    let free_dofs: Vec<usize> = (0..total_dofs).filter(|&d| !restrained[d]).collect();
-    if free_dofs.is_empty() {
+    // RCM node renumbering to minimize skyline profile bandwidth
+    let rcm_order = rcm_node_ordering(n_nodes, &adj_edges);
+    let mut dof_to_free: Vec<Option<usize>> = vec![None; total_dofs];
+    let mut free_to_dof: Vec<usize> = Vec::with_capacity(total_dofs);
+    for &node in &rcm_order {
+        let base = node * 6;
+        for c in 0..6 {
+            let d = base + c;
+            if !restrained[d] {
+                let f_idx = free_to_dof.len();
+                dof_to_free[d] = Some(f_idx);
+                free_to_dof.push(d);
+            }
+        }
+    }
+    let nf = free_to_dof.len();
+    if nf == 0 {
         return Err(FeaError::NoFreeDofs);
     }
 
-    // Partition K_FF * u_F = F_F
-    let nf = free_dofs.len();
-    let mut a_mat = vec![0.0_f64; nf * nf];
-    let mut b_vec = vec![0.0_f64; nf];
-    for (r, &dr) in free_dofs.iter().enumerate() {
-        b_vec[r] = f_global[dr];
-        for (c, &dc) in free_dofs.iter().enumerate() {
-            a_mat[r * nf + c] = k_global[dr * total_dofs + dc];
+    // Symbolic skyline profile heights from element connectivity
+    let mut col_heights = vec![0usize; nf];
+    let mut register_clique = |dofs: &[usize]| {
+        let mut min_f = usize::MAX;
+        for &d in dofs {
+            if let Some(fi) = dof_to_free[d] {
+                min_f = min_f.min(fi);
+            }
+        }
+        if min_f == usize::MAX {
+            return;
+        }
+        for &d in dofs {
+            if let Some(fi) = dof_to_free[d] {
+                let h = fi.saturating_sub(min_f);
+                if h > col_heights[fi] {
+                    col_heights[fi] = h;
+                }
+            }
+        }
+    };
+    for e in &elems {
+        let dofs = element_dof_map(e.i_node, e.j_node);
+        register_clique(&dofs);
+    }
+    for tri in &shell_tris {
+        let dofs = shell_dof_map(tri.nodes);
+        register_clique(&dofs);
+    }
+
+    let mut skyline = SkylineMatrix::new(nf, col_heights)?;
+    let skyline_nnz = skyline.nnz();
+    let skyline_avg_bandwidth = skyline.avg_bandwidth();
+
+    // Scatter frame & shell element stiffness into upper-triangle Skyline matrix
+    for e in &elems {
+        let dofs = element_dof_map(e.i_node, e.j_node);
+        for a in 0..12 {
+            let Some(fa) = dof_to_free[dofs[a]] else {
+                continue;
+            };
+            for b in a..12 {
+                let Some(fb) = dof_to_free[dofs[b]] else {
+                    continue;
+                };
+                let v = e.k_global[a][b];
+                if v != 0.0 {
+                    if fa <= fb {
+                        skyline.add(fa, fb, v);
+                    } else {
+                        skyline.add(fb, fa, v);
+                    }
+                }
+            }
+        }
+    }
+    for tri in &shell_tris {
+        let dofs = shell_dof_map(tri.nodes);
+        for a in 0..18 {
+            let Some(fa) = dof_to_free[dofs[a]] else {
+                continue;
+            };
+            for b in a..18 {
+                let Some(fb) = dof_to_free[dofs[b]] else {
+                    continue;
+                };
+                let v = tri.k_global[a][b];
+                if v != 0.0 {
+                    if fa <= fb {
+                        skyline.add(fa, fb, v);
+                    } else {
+                        skyline.add(fb, fa, v);
+                    }
+                }
+            }
         }
     }
 
-    let u_free = solve_linear_system(&mut a_mat, &mut b_vec, nf)?;
-    let mut u_global = vec![0.0_f64; total_dofs];
-    for (r, &dr) in free_dofs.iter().enumerate() {
-        u_global[dr] = u_free[r];
+    let mut b_vec = vec![0.0_f64; nf];
+    for (fi, &d) in free_to_dof.iter().enumerate() {
+        b_vec[fi] = f_global[d];
     }
 
-    // Support reactions: R = K * u - F
+    skyline.factorize_ldlt()?;
+    let u_free = skyline.solve_ldlt(&b_vec);
+
+    let mut u_global = vec![0.0_f64; total_dofs];
+    for (fi, &d) in free_to_dof.iter().enumerate() {
+        u_global[d] = u_free[fi];
+    }
+
+    // Element-by-element K*u accumulation for exact support reactions (zero O(n^2) dense matrix!)
+    let mut ku_global = vec![0.0_f64; total_dofs];
+    for e in &elems {
+        let dofs = element_dof_map(e.i_node, e.j_node);
+        for a in 0..12 {
+            let da = dofs[a];
+            if !restrained[da] {
+                continue;
+            }
+            let mut sum = 0.0;
+            for b in 0..12 {
+                sum += e.k_global[a][b] * u_global[dofs[b]];
+            }
+            ku_global[da] += sum;
+        }
+    }
+    for tri in &shell_tris {
+        let dofs = shell_dof_map(tri.nodes);
+        for a in 0..18 {
+            let da = dofs[a];
+            if !restrained[da] {
+                continue;
+            }
+            let mut sum = 0.0;
+            for b in 0..18 {
+                sum += tri.k_global[a][b] * u_global[dofs[b]];
+            }
+            ku_global[da] += sum;
+        }
+    }
+
     let mut reactions = Vec::new();
     let mut total_vertical_reaction_kn = 0.0;
     for (ni, node) in saf.point_connections.iter().enumerate() {
@@ -356,11 +596,7 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         for c in 0..6 {
             if restrained[base + c] {
                 let row = base + c;
-                let mut ku = 0.0;
-                for col in 0..total_dofs {
-                    ku += k_global[row * total_dofs + col] * u_global[col];
-                }
-                r_node[c] = (ku - f_global[row]) / 1_000.0;
+                r_node[c] = (ku_global[row] - f_global[row]) / 1_000.0;
             }
         }
         total_vertical_reaction_kn += r_node[2];
@@ -481,11 +717,56 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         });
     }
 
+    // Surface shell post-processing (slabs & shear walls)
+    let mut surf_accum: Vec<(f64, f64, f64, f64)> = vec![(0.0, 0.0, 0.0, 0.0); surface_meta.len()];
+    for tri in &shell_tris {
+        let dofs = shell_dof_map(tri.nodes);
+        let mut u_g = [0.0_f64; 18];
+        for a in 0..18 {
+            u_g[a] = u_global[dofs[a]];
+        }
+        let u_l = transform_shell_vec_to_local(&u_g, &tri.rot);
+        let (max_w_mm, max_m_kn_m_m, max_nxy_kn_m, vm_mpa) = shell_centroid_stress_resultants(
+            tri.local_x,
+            tri.local_y,
+            tri.e_pa,
+            tri.nu,
+            tri.t_m,
+            &u_l,
+        );
+        let acc = &mut surf_accum[tri.surface_idx];
+        acc.0 = acc.0.max(max_w_mm);
+        acc.1 = acc.1.max(max_m_kn_m_m);
+        acc.2 = acc.2.max(max_nxy_kn_m);
+        acc.3 = acc.3.max(vm_mpa);
+    }
+    let surfaces: Vec<SurfaceFeaResult> = surface_meta
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (surf, thickness_mm, tri_count))| {
+            let (w_mm, m_kn_m, nxy_kn, vm_mpa) = surf_accum[idx];
+            SurfaceFeaResult {
+                surface: surf.name.clone(),
+                member_type: surf.member_type.clone(),
+                thickness_mm: clean(thickness_mm),
+                triangle_count: tri_count,
+                max_deflection_mm: clean(w_mm),
+                max_moment_kn_m_per_m: clean(m_kn_m),
+                max_membrane_shear_kn_per_m: clean(nxy_kn),
+                max_von_mises_mpa: clean(vm_mpa),
+            }
+        })
+        .collect();
+
     Ok(FeaReport {
+        solver_kind: "skyline-ldlt-rcm".into(),
         node_count: n_nodes,
         member_count: elems.len(),
+        surface_count: surfaces.len(),
         total_dofs,
         free_dofs: nf,
+        skyline_nnz,
+        skyline_avg_bandwidth: clean(skyline_avg_bandwidth),
         beam_udl_kn_m: opts.beam_udl_kn_m,
         self_weight_factor: opts.self_weight_factor,
         max_displacement_mm: clean(max_disp_mm),
@@ -494,6 +775,7 @@ pub fn solve_saf_fea(saf: &SafModel, opts: &FeaLoadOptions) -> Result<FeaReport,
         displacements,
         reactions,
         members,
+        surfaces,
     })
 }
 
@@ -502,46 +784,76 @@ pub fn fea_report_to_markdown(rep: &FeaReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# RevCraft 3D Frame Direct-Stiffness FEA & ULS Rebar Detailing"
+        "# RevCraft 3D Frame & Shell Direct-Stiffness FEA & ULS Rebar Detailing"
     );
     let _ = writeln!(
         out,
-        "\n- **Model**: {} nodes, {} members, {} DOFs ({} free)\n- **Loading**: Beam UDL = {:.2} kN/m, Self-Weight Factor = {:.2}\n- **Peak Displacement**: {:.3} mm (governing node `{}`)\n- **Total Vertical Reaction** $\\Sigma R_z$: {:.2} kN\n",
+        "\n- **Model**: {} nodes, {} frame members, {} shells, {} DOFs ({} free)\n- **Solver**: `{}` (skyline nnz = {}, avg half-bandwidth = {:.1})\n- **Loading**: Beam UDL = {:.2} kN/m, Self-Weight Factor = {:.2}\n- **Peak Displacement**: {:.3} mm (governing node `{}`)\n- **Total Vertical Reaction** $\\Sigma R_z$: {:.2} kN\n",
         rep.node_count,
         rep.member_count,
+        rep.surface_count,
         rep.total_dofs,
         rep.free_dofs,
+        rep.solver_kind,
+        rep.skyline_nnz,
+        rep.skyline_avg_bandwidth,
         rep.beam_udl_kn_m,
         rep.self_weight_factor,
         rep.max_displacement_mm,
         rep.governing_node,
         rep.total_vertical_reaction_kn
     );
-    let _ = writeln!(
-        out,
-        "| Member | Type | L (m) | N (kN) | V_max (kN) | M_max (kN·m) | EC2 Rebar | ACI 318 Rebar |"
-    );
-    let _ = writeln!(
-        out,
-        "|--------|------|-------|--------|------------|--------------|-----------|---------------|"
-    );
-    for m in &rep.members {
+    if !rep.members.is_empty() {
         let _ = writeln!(
             out,
-            "| {} | {} | {:.2} | {:.1} | {:.1} | {:.1} | {} + {} ({}) | {} + {} ({}) |",
-            m.member,
-            m.member_type,
-            m.length_m,
-            m.axial_n_kn,
-            m.max_shear_kn,
-            m.max_moment_kn_m,
-            m.ec2_rebar.longitudinal_callout,
-            m.ec2_rebar.stirrup_callout,
-            m.ec2_rebar.status,
-            m.aci318_rebar.longitudinal_callout,
-            m.aci318_rebar.stirrup_callout,
-            m.aci318_rebar.status
+            "| Member | Type | L (m) | N (kN) | V_max (kN) | M_max (kN·m) | EC2 Rebar | ACI 318 Rebar |"
         );
+        let _ = writeln!(
+            out,
+            "|--------|------|-------|--------|------------|--------------|-----------|---------------|"
+        );
+        for m in &rep.members {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {:.2} | {:.1} | {:.1} | {:.1} | {} + {} ({}) | {} + {} ({}) |",
+                m.member,
+                m.member_type,
+                m.length_m,
+                m.axial_n_kn,
+                m.max_shear_kn,
+                m.max_moment_kn_m,
+                m.ec2_rebar.longitudinal_callout,
+                m.ec2_rebar.stirrup_callout,
+                m.ec2_rebar.status,
+                m.aci318_rebar.longitudinal_callout,
+                m.aci318_rebar.stirrup_callout,
+                m.aci318_rebar.status
+            );
+        }
+    }
+    if !rep.surfaces.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n| Surface | Type | t (mm) | Tris | w_max (mm) | M_max (kN·m/m) | N_xy (kN/m) | von Mises (MPa) |"
+        );
+        let _ = writeln!(
+            out,
+            "|---------|------|--------|------|------------|----------------|-------------|-----------------|"
+        );
+        for s in &rep.surfaces {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {:.0} | {} | {:.3} | {:.2} | {:.2} | {:.2} |",
+                s.surface,
+                s.member_type,
+                s.thickness_mm,
+                s.triangle_count,
+                s.max_deflection_mm,
+                s.max_moment_kn_m_per_m,
+                s.max_membrane_shear_kn_per_m,
+                s.max_von_mises_mpa
+            );
+        }
     }
     out
 }
@@ -796,66 +1108,712 @@ fn consistent_udl_local(w_l: [f64; 3], l: f64) -> [f64; 12] {
     ]
 }
 
-/// Pure-Rust dense Gaussian elimination with partial pivoting and scale-relative singularity guard.
-fn solve_linear_system(a: &mut [f64], b: &mut [f64], n: usize) -> Result<Vec<f64>, FeaError> {
-    let mut max_diag = 0.0_f64;
-    for i in 0..n {
-        let v = a[i * n + i].abs();
-        if v.is_finite() {
-            max_diag = max_diag.max(v);
+/// Reverse Cuthill-McKee (RCM) node ordering across all connected components to minimize
+/// symmetric Skyline matrix profile bandwidth.
+fn rcm_node_ordering(n_nodes: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for &(u, v) in edges {
+        if u < n_nodes && v < n_nodes && u != v {
+            adj[u].push(v);
+            adj[v].push(u);
         }
     }
-    let pivot_tol = SINGULAR_PIVOT_REL_TOL * max_diag.max(1.0);
-    for k in 0..n {
-        let mut pivot_row = k;
-        let mut pivot_val = a[k * n + k].abs();
-        for r in (k + 1)..n {
-            let v = a[r * n + k].abs();
-            if v > pivot_val {
-                pivot_val = v;
-                pivot_row = r;
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+
+    let mut visited = vec![false; n_nodes];
+    let mut order = Vec::with_capacity(n_nodes);
+
+    while order.len() < n_nodes {
+        // Pick unvisited node with minimum degree (tie-break by node index for determinism).
+        let Some(start) = (0..n_nodes)
+            .filter(|&i| !visited[i])
+            .min_by_key(|&i| (adj[i].len(), i))
+        else {
+            break;
+        };
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        visited[start] = true;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            let mut next: Vec<usize> = adj[u].iter().copied().filter(|&v| !visited[v]).collect();
+            next.sort_unstable_by_key(|&v| (adj[v].len(), v));
+            for v in next {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
             }
         }
-        if !pivot_val.is_finite() || pivot_val < pivot_tol {
-            return Err(FeaError::SingularSystem);
+        comp.reverse();
+        order.extend(comp);
+    }
+    order
+}
+
+/// Flat-array upper-triangle symmetric Skyline (active-column / profile) matrix with in-place `LDL^T`.
+struct SkylineMatrix {
+    n: usize,
+    col_heights: Vec<usize>,
+    diag_idx: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl SkylineMatrix {
+    fn new(n: usize, col_heights: Vec<usize>) -> Result<Self, FeaError> {
+        let mut diag_idx = Vec::with_capacity(n);
+        let mut total_nnz = 0usize;
+        for &h in &col_heights {
+            total_nnz = total_nnz
+                .checked_add(h)
+                .and_then(|v| v.checked_add(1))
+                .ok_or(FeaError::TooManyDofs(n))?;
+            diag_idx.push(total_nnz - 1);
         }
-        if pivot_row != k {
-            for c in k..n {
-                a.swap(k * n + c, pivot_row * n + c);
-            }
-            b.swap(k, pivot_row);
+        let bytes = total_nnz.checked_mul(8).ok_or(FeaError::TooManyDofs(n))?;
+        if bytes > MAX_SKYLINE_BYTES {
+            return Err(FeaError::TooManyDofs(n));
         }
-        let piv = a[k * n + k];
-        for r in (k + 1)..n {
-            let factor = a[r * n + k] / piv;
-            if factor == 0.0 {
-                continue;
-            }
-            a[r * n + k] = 0.0;
-            for c in (k + 1)..n {
-                a[r * n + c] -= factor * a[k * n + c];
-            }
-            b[r] -= factor * b[k];
+        Ok(Self {
+            n,
+            col_heights,
+            diag_idx,
+            values: vec![0.0_f64; total_nnz],
+        })
+    }
+
+    fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    fn avg_bandwidth(&self) -> f64 {
+        if self.n == 0 {
+            0.0
+        } else {
+            self.values.len() as f64 / self.n as f64
         }
     }
 
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for c in (i + 1)..n {
-            sum -= a[i * n + c] * x[c];
+    #[inline]
+    fn idx(&self, i: usize, j: usize) -> Option<usize> {
+        debug_assert!(i <= j);
+        let h = self.col_heights[j];
+        let dist = j - i;
+        if dist > h {
+            None
+        } else {
+            Some(self.diag_idx[j] - dist)
         }
-        let diag = a[i * n + i];
-        if !diag.is_finite() || diag.abs() < pivot_tol {
-            return Err(FeaError::SingularSystem);
-        }
-        let val = sum / diag;
-        if !val.is_finite() {
-            return Err(FeaError::SingularSystem);
-        }
-        x[i] = val;
     }
-    Ok(x)
+
+    #[inline]
+    fn add(&mut self, i: usize, j: usize, v: f64) {
+        if let Some(pos) = self.idx(i, j) {
+            self.values[pos] += v;
+        }
+    }
+
+    /// Classic `COLSOL` in-place `LDL^T` factorization with scale-relative pivot guard.
+    /// After factorization: diagonal stores `D_jj`, off-diagonal `(i < j)` stores `U_ij = L_ji`.
+    fn factorize_ldlt(&mut self) -> Result<(), FeaError> {
+        let mut max_diag = 0.0_f64;
+        for j in 0..self.n {
+            let d = self.values[self.diag_idx[j]].abs();
+            if d.is_finite() {
+                max_diag = max_diag.max(d);
+            }
+        }
+        let pivot_tol = SINGULAR_PIVOT_REL_TOL * max_diag.max(1.0);
+        let mut g_col: Vec<f64> = Vec::new();
+
+        for j in 0..self.n {
+            let hj = self.col_heights[j];
+            let first_j = j - hj;
+            let dj_pos = self.diag_idx[j];
+            g_col.clear();
+            g_col.resize(hj, 0.0);
+
+            for i in first_j..j {
+                let hi = self.col_heights[i];
+                let first_i = i - hi;
+                let k_start = first_i.max(first_j);
+                let mut sum = self.values[dj_pos - (j - i)];
+                if k_start < i {
+                    let di_pos = self.diag_idx[i];
+                    let col_i_start = di_pos - (i - k_start);
+                    let len = i - k_start;
+                    let g_off = k_start - first_j;
+                    let col_i_slice = &self.values[col_i_start..col_i_start + len];
+                    let g_slice = &g_col[g_off..g_off + len];
+                    for (&u_ki, &g_kj) in col_i_slice.iter().zip(g_slice.iter()) {
+                        sum -= u_ki * g_kj;
+                    }
+                }
+                g_col[i - first_j] = sum;
+                let d_ii = self.values[self.diag_idx[i]];
+                let u_ij = sum / d_ii;
+                self.values[dj_pos - (j - i)] = u_ij;
+                self.values[dj_pos] -= sum * u_ij;
+            }
+
+            let d_jj = self.values[dj_pos];
+            if !d_jj.is_finite() || d_jj <= pivot_tol {
+                return Err(FeaError::SingularSystem);
+            }
+        }
+        Ok(())
+    }
+
+    /// Solves `L * D * L^T * x = b` using the factorized Skyline storage.
+    fn solve_ldlt(&self, b: &[f64]) -> Vec<f64> {
+        let mut x = b.to_vec();
+        // Forward substitution: L * y = b
+        for j in 0..self.n {
+            let hj = self.col_heights[j];
+            if hj == 0 {
+                continue;
+            }
+            let first_j = j - hj;
+            let dj_pos = self.diag_idx[j];
+            let col_slice = &self.values[dj_pos - hj..dj_pos];
+            let mut sum = 0.0;
+            for (&u_ij, &xi) in col_slice.iter().zip(x[first_j..j].iter()) {
+                sum += u_ij * xi;
+            }
+            x[j] -= sum;
+        }
+        // Diagonal scaling: D * z = y
+        for (j, xj) in x.iter_mut().enumerate().take(self.n) {
+            *xj /= self.values[self.diag_idx[j]];
+        }
+        // Back substitution: L^T * x = z
+        for j in (0..self.n).rev() {
+            let hj = self.col_heights[j];
+            if hj == 0 {
+                continue;
+            }
+            let first_j = j - hj;
+            let dj_pos = self.diag_idx[j];
+            let xj = x[j];
+            let col_slice = &self.values[dj_pos - hj..dj_pos];
+            for (&u_ij, xi) in col_slice.iter().zip(x[first_j..j].iter_mut()) {
+                *xi -= u_ij * xj;
+            }
+        }
+        x
+    }
+}
+
+const fn shell_dof_map(nodes: [usize; 3]) -> [usize; 18] {
+    let b0 = nodes[0] * 6;
+    let b1 = nodes[1] * 6;
+    let b2 = nodes[2] * 6;
+    [
+        b0,
+        b0 + 1,
+        b0 + 2,
+        b0 + 3,
+        b0 + 4,
+        b0 + 5,
+        b1,
+        b1 + 1,
+        b1 + 2,
+        b1 + 3,
+        b1 + 4,
+        b1 + 5,
+        b2,
+        b2 + 1,
+        b2 + 2,
+        b2 + 3,
+        b2 + 4,
+        b2 + 5,
+    ]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+/// Projects a 3D planar `SafSurfaceMember` polygon onto a consistent local `(e1, e2, n)` frame
+/// and triangulates it via ear-clipping (handling convex, concave, and edge-split polygons).
+#[allow(clippy::type_complexity)]
+fn triangulate_surface_polygon(
+    poly: &[(usize, [f64; 3])],
+) -> Option<([[f64; 3]; 3], Vec<([usize; 3], [f64; 3], [f64; 3], f64)>)> {
+    if poly.len() < 3 {
+        return None;
+    }
+    // Newell's method for robust polygon normal even with collinear intermediate nodes.
+    let mut n_raw = [0.0_f64; 3];
+    for i in 0..poly.len() {
+        let a = poly[i].1;
+        let b = poly[(i + 1) % poly.len()].1;
+        n_raw[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n_raw[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n_raw[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let n_len = norm3(n_raw);
+    if !n_len.is_finite() || n_len < 1e-9 {
+        return None;
+    }
+    let mut normal = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
+    // For horizontal slabs, orient normal upward (+Z) so local w aligns with global +Z.
+    if normal[2].abs() > 0.9 && normal[2] < 0.0 {
+        normal = [-normal[0], -normal[1], -normal[2]];
+    }
+    let ref_axis = if normal[2].abs() < 0.9 {
+        normalize(cross([0.0, 0.0, 1.0], normal))
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1_proj = [
+        ref_axis[0] - dot3(ref_axis, normal) * normal[0],
+        ref_axis[1] - dot3(ref_axis, normal) * normal[1],
+        ref_axis[2] - dot3(ref_axis, normal) * normal[2],
+    ];
+    let e1 = normalize(e1_proj);
+    let e2 = normalize(cross(normal, e1));
+    let rot = [e1, e2, normal];
+
+    let origin = poly[0].1;
+    let mut pts2: Vec<(usize, f64, f64)> = poly
+        .iter()
+        .map(|&(ni, p)| {
+            let d = sub3(p, origin);
+            (ni, dot3(d, e1), dot3(d, e2))
+        })
+        .collect();
+
+    // Ensure CCW winding in 2D local plane.
+    let mut signed_area2 = 0.0_f64;
+    for i in 0..pts2.len() {
+        let (_, x0, y0) = pts2[i];
+        let (_, x1, y1) = pts2[(i + 1) % pts2.len()];
+        signed_area2 += x0 * y1 - x1 * y0;
+    }
+    if signed_area2 < 0.0 {
+        pts2.reverse();
+    }
+
+    // Ear-clipping triangulation (handles intermediate collinear vertices gracefully).
+    let mut rem: Vec<usize> = (0..pts2.len()).collect();
+    let mut out_tris = Vec::with_capacity(pts2.len().saturating_sub(2));
+    let mut guard = pts2.len() * pts2.len() + 8;
+
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let i_prev = rem[(i + m - 1) % m];
+            let i_curr = rem[i];
+            let i_next = rem[(i + 1) % m];
+            let (n0, x0, y0) = pts2[i_prev];
+            let (n1, x1, y1) = pts2[i_curr];
+            let (n2, x2, y2) = pts2[i_next];
+            let cross2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if cross2 <= 1e-9 {
+                continue;
+            }
+            let mut contains_other = false;
+            for &other in &rem {
+                if other == i_prev || other == i_curr || other == i_next {
+                    continue;
+                }
+                let (_, px, py) = pts2[other];
+                if point_in_tri_2d([px, py], [x0, y0], [x1, y1], [x2, y2]) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                let area = 0.5 * cross2;
+                if area > 1e-6 && n0 != n1 && n1 != n2 && n2 != n0 {
+                    out_tris.push(([n0, n1, n2], [x0, x1, x2], [y0, y1, y2], area));
+                }
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Fallback: clip the vertex with largest positive cross product that contains no
+            // strictly interior polygon vertex (handles collinear edges safely on concave loops).
+            let mut best_i = None;
+            let mut best_c = 1e-9_f64;
+            for i in 0..m {
+                let i_prev = rem[(i + m - 1) % m];
+                let i_curr = rem[i];
+                let i_next = rem[(i + 1) % m];
+                let (_, x0, y0) = pts2[i_prev];
+                let (_, x1, y1) = pts2[i_curr];
+                let (_, x2, y2) = pts2[i_next];
+                let c = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if c <= best_c {
+                    continue;
+                }
+                let has_interior = rem.iter().any(|&other| {
+                    other != i_prev
+                        && other != i_curr
+                        && other != i_next
+                        && point_in_tri_2d(
+                            [pts2[other].1, pts2[other].2],
+                            [x0, y0],
+                            [x1, y1],
+                            [x2, y2],
+                        )
+                });
+                if !has_interior {
+                    best_c = c;
+                    best_i = Some(i);
+                }
+            }
+            if let Some(i) = best_i {
+                let (n0, x0, y0) = pts2[rem[(i + m - 1) % m]];
+                let (n1, x1, y1) = pts2[rem[i]];
+                let (n2, x2, y2) = pts2[rem[(i + 1) % m]];
+                let area = 0.5 * best_c;
+                if area > 1e-6 && n0 != n1 && n1 != n2 && n2 != n0 {
+                    out_tris.push(([n0, n1, n2], [x0, x1, x2], [y0, y1, y2], area));
+                }
+                rem.remove(i);
+            } else {
+                break;
+            }
+        }
+    }
+    if rem.len() == 3 {
+        let (n0, x0, y0) = pts2[rem[0]];
+        let (n1, x1, y1) = pts2[rem[1]];
+        let (n2, x2, y2) = pts2[rem[2]];
+        let cross2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if cross2 > 1e-6 && n0 != n1 && n1 != n2 && n2 != n0 {
+            out_tris.push(([n0, n1, n2], [x0, x1, x2], [y0, y1, y2], 0.5 * cross2));
+        }
+    }
+    if out_tris.is_empty() {
+        None
+    } else {
+        Some((rot, out_tris))
+    }
+}
+
+fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let c0 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let c1 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+    let c2 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+    c0 > 1e-9 && c1 > 1e-9 && c2 > 1e-9
+}
+
+/// Computes the 6×9 nodal slope mapping matrices `(Bx_nodal, By_nodal)` for the Batoz (1980)
+/// Discrete Kirchhoff Triangle (DKT) with right-hand-rule DOFs `[w1, rx1, ry1, w2, rx2, ry2, w3, rx3, ry3]`.
+fn dkt_nodal_slope_matrices(x: [f64; 3], y: [f64; 3]) -> ([[f64; 9]; 6], [[f64; 9]; 6]) {
+    let mut bx = [[0.0_f64; 9]; 6];
+    let mut by = [[0.0_f64; 9]; 6];
+    // Corner nodes 0, 1, 2: βx = ∂w/∂x = -ry, βy = ∂w/∂y = +rx
+    for i in 0..3 {
+        bx[i][3 * i + 2] = -1.0;
+        by[i][3 * i + 1] = 1.0;
+    }
+    // Mid-edge nodes: 3 on edge (1->2), 4 on edge (2->0), 5 on edge (0->1)
+    let edges = [(3usize, 1usize, 2usize), (4, 2, 0), (5, 0, 1)];
+    for (m, i, j) in edges {
+        let dx = x[j] - x[i];
+        let dy = y[j] - y[i];
+        let l = (dx * dx + dy * dy).sqrt().max(1e-12);
+        let tx = dx / l;
+        let ty = dy / l;
+        let nx = -ty;
+        let ny = tx;
+
+        // w,s(m) = (1.5/l)*(w_j - w_i) - 0.25*(tx*(wx_i + wx_j) + ty*(wy_i + wy_j))
+        // w,n(m) = 0.5*(nx*(wx_i + wx_j) + ny*(wy_i + wy_j))
+        // with wx = -ry (dof 3*k+2), wy = +rx (dof 3*k+1)
+        let mut ws = [0.0_f64; 9];
+        let mut wn = [0.0_f64; 9];
+        ws[3 * i] = -1.5 / l;
+        ws[3 * j] = 1.5 / l;
+        ws[3 * i + 2] = 0.25 * tx;
+        ws[3 * j + 2] = 0.25 * tx;
+        ws[3 * i + 1] = -0.25 * ty;
+        ws[3 * j + 1] = -0.25 * ty;
+
+        wn[3 * i + 2] = -0.5 * nx;
+        wn[3 * j + 2] = -0.5 * nx;
+        wn[3 * i + 1] = 0.5 * ny;
+        wn[3 * j + 1] = 0.5 * ny;
+
+        for c in 0..9 {
+            bx[m][c] = tx * ws[c] + nx * wn[c];
+            by[m][c] = ty * ws[c] + ny * wn[c];
+        }
+    }
+    (bx, by)
+}
+
+/// Evaluates the DKT curvature-displacement matrix `B_b(xi, eta)` (3×9).
+fn dkt_b_matrix(
+    x: [f64; 3],
+    y: [f64; 3],
+    bx: &[[f64; 9]; 6],
+    by: &[[f64; 9]; 6],
+    xi: f64,
+    eta: f64,
+) -> [[f64; 9]; 3] {
+    let dn_dxi = [
+        4.0 * (xi + eta) - 3.0,
+        4.0 * xi - 1.0,
+        0.0,
+        4.0 * eta,
+        -4.0 * eta,
+        4.0 * (1.0 - 2.0 * xi - eta),
+    ];
+    let dn_deta = [
+        4.0 * (xi + eta) - 3.0,
+        0.0,
+        4.0 * eta - 1.0,
+        4.0 * xi,
+        4.0 * (1.0 - xi - 2.0 * eta),
+        -4.0 * xi,
+    ];
+    let j00 = x[1] - x[0];
+    let j01 = y[1] - y[0];
+    let j10 = x[2] - x[0];
+    let j11 = y[2] - y[0];
+    let two_a = j00 * j11 - j01 * j10;
+    let inv_2a = 1.0 / two_a;
+    let mut dn_dx = [0.0_f64; 6];
+    let mut dn_dy = [0.0_f64; 6];
+    for k in 0..6 {
+        dn_dx[k] = (j11 * dn_dxi[k] - j01 * dn_deta[k]) * inv_2a;
+        dn_dy[k] = (-j10 * dn_dxi[k] + j00 * dn_deta[k]) * inv_2a;
+    }
+    let mut bb = [[0.0_f64; 9]; 3];
+    for c in 0..9 {
+        let mut r0 = 0.0;
+        let mut r1 = 0.0;
+        let mut r2 = 0.0;
+        for k in 0..6 {
+            r0 += dn_dx[k] * bx[k][c];
+            r1 += dn_dy[k] * by[k][c];
+            r2 += dn_dy[k] * bx[k][c] + dn_dx[k] * by[k][c];
+        }
+        bb[0][c] = r0;
+        bb[1][c] = r1;
+        bb[2][c] = r2;
+    }
+    bb
+}
+
+/// 18×18 local 3D flat shell stiffness matrix (`CST` membrane + `DKT` bending + stabilized drilling).
+fn local_shell_stiffness_18x18(
+    x: [f64; 3],
+    y: [f64; 3],
+    e_pa: f64,
+    nu: f64,
+    t_m: f64,
+) -> [[f64; 18]; 18] {
+    let mut k = [[0.0_f64; 18]; 18];
+    let two_a = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+    let area = 0.5 * two_a.abs();
+    if area <= 1e-12 {
+        return k;
+    }
+
+    // 1. CST membrane block (DOFs [u, v] at local indices {0,1, 6,7, 12,13})
+    let y23 = y[1] - y[2];
+    let y31 = y[2] - y[0];
+    let y12 = y[0] - y[1];
+    let x32 = x[2] - x[1];
+    let x13 = x[0] - x[2];
+    let x21 = x[1] - x[0];
+    let inv_2a = 1.0 / two_a;
+    let bm = [
+        [y23 * inv_2a, 0.0, y31 * inv_2a, 0.0, y12 * inv_2a, 0.0],
+        [0.0, x32 * inv_2a, 0.0, x13 * inv_2a, 0.0, x21 * inv_2a],
+        [
+            x32 * inv_2a,
+            y23 * inv_2a,
+            x13 * inv_2a,
+            y31 * inv_2a,
+            x21 * inv_2a,
+            y12 * inv_2a,
+        ],
+    ];
+    let dm_fac = e_pa * t_m / (1.0 - nu * nu);
+    let dm = [
+        [dm_fac, dm_fac * nu, 0.0],
+        [dm_fac * nu, dm_fac, 0.0],
+        [0.0, 0.0, dm_fac * 0.5 * (1.0 - nu)],
+    ];
+    let m_idx = [0usize, 1, 6, 7, 12, 13];
+    for r in 0..6 {
+        let mut db_r = [0.0_f64; 3];
+        for p in 0..3 {
+            db_r[p] = dm[p][0] * bm[0][r] + dm[p][1] * bm[1][r] + dm[p][2] * bm[2][r];
+        }
+        for c in 0..6 {
+            let val = area * (bm[0][c] * db_r[0] + bm[1][c] * db_r[1] + bm[2][c] * db_r[2]);
+            k[m_idx[r]][m_idx[c]] += val;
+        }
+    }
+
+    // 2. DKT plate bending block (DOFs [w, rx, ry] at {2,3,4, 8,9,10, 14,15,16}), 3-pt Hammer rule
+    let (bx, by) = dkt_nodal_slope_matrices(x, y);
+    let db_fac = e_pa * t_m.powi(3) / (12.0 * (1.0 - nu * nu));
+    let db = [
+        [db_fac, db_fac * nu, 0.0],
+        [db_fac * nu, db_fac, 0.0],
+        [0.0, 0.0, db_fac * 0.5 * (1.0 - nu)],
+    ];
+    let b_idx = [2usize, 3, 4, 8, 9, 10, 14, 15, 16];
+    let w_gp = area / 3.0;
+    for &(xi, eta) in &[(0.5, 0.5), (0.0, 0.5), (0.5, 0.0)] {
+        let bb = dkt_b_matrix(x, y, &bx, &by, xi, eta);
+        for r in 0..9 {
+            let mut db_r = [0.0_f64; 3];
+            for p in 0..3 {
+                db_r[p] = db[p][0] * bb[0][r] + db[p][1] * bb[1][r] + db[p][2] * bb[2][r];
+            }
+            for c in 0..9 {
+                let val = w_gp * (bb[0][c] * db_r[0] + bb[1][c] * db_r[1] + bb[2][c] * db_r[2]);
+                k[b_idx[r]][b_idx[c]] += val;
+            }
+        }
+    }
+
+    // 3. Stabilized drilling stiffness on rz ({5, 11, 17}) with zero rigid-body rotation energy
+    let k_rz = DRILLING_STAB_ALPHA * e_pa * t_m * area;
+    let rz_idx = [5usize, 11, 17];
+    for i in 0..3 {
+        for j in 0..3 {
+            let coeff = if i == j { 1.0 } else { -0.5 };
+            k[rz_idx[i]][rz_idx[j]] += k_rz * coeff;
+        }
+    }
+    // Tiny diagonal anchor (1e-6 * k_rz) prevents singular rz mode when an entire coplanar mesh has no rz support
+    for &idx in &rz_idx {
+        k[idx][idx] += 1e-6 * k_rz;
+    }
+
+    k
+}
+
+/// Computes `K_g = T^T * K_l * T` for 18×18 shell stiffness exploiting 6×6 blocks of 3×3 `R`.
+fn transform_shell_stiffness_to_global(
+    k_l: &[[f64; 18]; 18],
+    r: &[[f64; 3]; 3],
+) -> [[f64; 18]; 18] {
+    let mut k_g = [[0.0_f64; 18]; 18];
+    for bi in 0..6 {
+        for bj in 0..6 {
+            let ri = bi * 3;
+            let cj = bj * 3;
+            let mut tmp = [[0.0_f64; 3]; 3];
+            for p in 0..3 {
+                for q in 0..3 {
+                    tmp[p][q] = k_l[ri + p][cj] * r[0][q]
+                        + k_l[ri + p][cj + 1] * r[1][q]
+                        + k_l[ri + p][cj + 2] * r[2][q];
+                }
+            }
+            for p in 0..3 {
+                for q in 0..3 {
+                    k_g[ri + p][cj + q] =
+                        r[0][p] * tmp[0][q] + r[1][p] * tmp[1][q] + r[2][p] * tmp[2][q];
+                }
+            }
+        }
+    }
+    k_g
+}
+
+fn transform_shell_vec_to_local(v_g: &[f64; 18], r: &[[f64; 3]; 3]) -> [f64; 18] {
+    let mut out = [0.0_f64; 18];
+    for blk in 0..6 {
+        let o = blk * 3;
+        let sub = mat3_vec(r, [v_g[o], v_g[o + 1], v_g[o + 2]]);
+        out[o] = sub[0];
+        out[o + 1] = sub[1];
+        out[o + 2] = sub[2];
+    }
+    out
+}
+
+/// Evaluates shell centroid `(1/3, 1/3)` deflection (mm), max bending moment (kN·m/m),
+/// membrane shear `|N_xy|` (kN/m), and top/bottom fiber von Mises stress (MPa).
+fn shell_centroid_stress_resultants(
+    x: [f64; 3],
+    y: [f64; 3],
+    e_pa: f64,
+    nu: f64,
+    t_m: f64,
+    u_l: &[f64; 18],
+) -> (f64, f64, f64, f64) {
+    let max_w_mm = u_l[2].abs().max(u_l[8].abs()).max(u_l[14].abs()) * 1_000.0;
+    let two_a = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+    if two_a.abs() <= 1e-12 {
+        return (max_w_mm, 0.0, 0.0, 0.0);
+    }
+    let inv_2a = 1.0 / two_a;
+    let u_m = [u_l[0], u_l[1], u_l[6], u_l[7], u_l[12], u_l[13]];
+    let eps_m = [
+        ((y[1] - y[2]) * u_m[0] + (y[2] - y[0]) * u_m[2] + (y[0] - y[1]) * u_m[4]) * inv_2a,
+        ((x[2] - x[1]) * u_m[1] + (x[0] - x[2]) * u_m[3] + (x[1] - x[0]) * u_m[5]) * inv_2a,
+        ((x[2] - x[1]) * u_m[0]
+            + (y[1] - y[2]) * u_m[1]
+            + (x[0] - x[2]) * u_m[2]
+            + (y[2] - y[0]) * u_m[3]
+            + (x[1] - x[0]) * u_m[4]
+            + (y[0] - y[1]) * u_m[5])
+            * inv_2a,
+    ];
+    let dm_fac = e_pa * t_m / (1.0 - nu * nu);
+    let n_xx = dm_fac * (eps_m[0] + nu * eps_m[1]);
+    let n_yy = dm_fac * (nu * eps_m[0] + eps_m[1]);
+    let n_xy = dm_fac * 0.5 * (1.0 - nu) * eps_m[2];
+
+    let (bx, by) = dkt_nodal_slope_matrices(x, y);
+    let bb = dkt_b_matrix(x, y, &bx, &by, 1.0 / 3.0, 1.0 / 3.0);
+    let u_b = [
+        u_l[2], u_l[3], u_l[4], u_l[8], u_l[9], u_l[10], u_l[14], u_l[15], u_l[16],
+    ];
+    let mut kappa = [0.0_f64; 3];
+    for r in 0..3 {
+        for c in 0..9 {
+            kappa[r] += bb[r][c] * u_b[c];
+        }
+    }
+    let db_fac = e_pa * t_m.powi(3) / (12.0 * (1.0 - nu * nu));
+    let m_xx = db_fac * (kappa[0] + nu * kappa[1]);
+    let m_yy = db_fac * (nu * kappa[0] + kappa[1]);
+    let m_xy = db_fac * 0.5 * (1.0 - nu) * kappa[2];
+
+    let vm_fiber = |sign: f64| -> f64 {
+        let sxx = n_xx / t_m + sign * 6.0 * m_xx / (t_m * t_m);
+        let syy = n_yy / t_m + sign * 6.0 * m_yy / (t_m * t_m);
+        let txy = n_xy / t_m + sign * 6.0 * m_xy / (t_m * t_m);
+        (sxx * sxx - sxx * syy + syy * syy + 3.0 * txy * txy)
+            .max(0.0)
+            .sqrt()
+            / 1e6
+    };
+    let vm_mpa = vm_fiber(1.0).max(vm_fiber(-1.0));
+    let max_m_kn_m_m = m_xx.abs().max(m_yy.abs()).max(m_xy.abs()) / 1_000.0;
+    let max_nxy_kn_m = n_xy.abs() / 1_000.0;
+    (max_w_mm, max_m_kn_m_m, max_nxy_kn_m, vm_mpa)
 }
 
 /// Automated Eurocode 2 (EN 1992-1-1) ULS rebar sizing for concrete beams & columns (`C30/35`, `B500B`).
@@ -1247,6 +2205,7 @@ mod tests {
         let opts = FeaLoadOptions {
             beam_udl_kn_m: 0.0,
             self_weight_factor: 0.0,
+            slab_pressure_kpa: 0.0,
             nodal_loads: vec![NodalLoad {
                 node: "N2".into(),
                 force_kn: [0.0, 0.0, -p_kn],
@@ -1277,7 +2236,7 @@ mod tests {
         let opts = FeaLoadOptions {
             beam_udl_kn_m: w,
             self_weight_factor: 0.0,
-            nodal_loads: Vec::new(),
+            ..FeaLoadOptions::default()
         };
         let rep = solve_saf_fea(&saf, &opts).expect("simply supported beam should solve");
         let expected_m = w * l * l / 8.0; // 90.0 kN·m
@@ -1315,7 +2274,7 @@ mod tests {
             &FeaLoadOptions {
                 beam_udl_kn_m: w,
                 self_weight_factor: 0.0,
-                nodal_loads: Vec::new(),
+                ..FeaLoadOptions::default()
             },
         );
         assert_eq!(rep, Err(FeaError::NoFreeDofs));
@@ -1340,7 +2299,7 @@ mod tests {
             &FeaLoadOptions {
                 beam_udl_kn_m: w,
                 self_weight_factor: 0.0,
-                nodal_loads: Vec::new(),
+                ..FeaLoadOptions::default()
             },
         )
         .expect("propped cantilever solves");
@@ -1442,5 +2401,273 @@ mod tests {
             solve_saf_fea(&saf, &FeaLoadOptions::default()),
             Err(FeaError::SingularSystem)
         );
+    }
+
+    #[test]
+    fn dkt_cst_shell_simply_supported_square_plate_matches_navier_benchmark() {
+        // Navier benchmark: a = 6.0 m, t = 0.20 m, E = 30 GPa, nu = 0.2, q = 10 kPa on 8x8 mesh.
+        // Analytical solution: w_max = 0.00406235 * q * a^4 / D = 2.5271 mm.
+        let n_div = 8usize;
+        let a = 6.0_f64;
+        let step = a / n_div as f64;
+        let mut nodes = Vec::new();
+        let mut supports = Vec::new();
+        for iy in 0..=n_div {
+            for ix in 0..=n_div {
+                let name = format!("P_{ix}_{iy}");
+                nodes.push(SafPointConnection {
+                    id: name.clone(),
+                    name: name.clone(),
+                    x_m: ix as f64 * step,
+                    y_m: iy as f64 * step,
+                    z_m: 0.0,
+                });
+                let on_edge = ix == 0 || ix == n_div || iy == 0 || iy == n_div;
+                if on_edge {
+                    let fix_xy = ix == 0 && iy == 0;
+                    let fix_y = ix == n_div && iy == 0;
+                    supports.push(SafPointSupport {
+                        id: format!("SUP_{ix}_{iy}"),
+                        name: format!("SUP_{ix}_{iy}"),
+                        support_type: "Standard".into(),
+                        boundary_condition: "In node".into(),
+                        node: name,
+                        ux: if fix_xy { "Rigid" } else { "Free" }.into(),
+                        uy: if fix_xy || fix_y { "Rigid" } else { "Free" }.into(),
+                        uz: "Rigid".into(),
+                        fix: "Free".into(),
+                        fiy: "Free".into(),
+                        fiz: "Free".into(),
+                    });
+                }
+            }
+        }
+        let mut surfaces = Vec::new();
+        for iy in 0..n_div {
+            for ix in 0..n_div {
+                let n00 = format!("P_{ix}_{iy}");
+                let n10 = format!("P_{}_{iy}", ix + 1);
+                let n11 = format!("P_{}_{}", ix + 1, iy + 1);
+                let n01 = format!("P_{ix}_{}", iy + 1);
+                surfaces.push(SafSurfaceMember {
+                    id: format!("QUAD_{ix}_{iy}"),
+                    name: format!("QUAD_{ix}_{iy}"),
+                    member_type: "Plate".into(),
+                    material: "CONC_30".into(),
+                    thickness_type: "Constant".into(),
+                    thickness_mm: "200".into(),
+                    system_plane_at: "Centre".into(),
+                    nodes: vec![n00, n10, n11, n01],
+                    edges: vec!["Line".into(); 4],
+                    area_m2: step * step,
+                    layer: Some("L1".into()),
+                    lcs_type: "x by vector".into(),
+                    lcs_vec_x: 1.0,
+                    lcs_vec_y: 0.0,
+                    lcs_vec_z: 0.0,
+                    lcs_rotation_deg: 0.0,
+                    analysis_z_ecc_mm: 0.0,
+                    shape: "Flat".into(),
+                    behavior_in_analysis: "Isotropic".into(),
+                });
+            }
+        }
+        let saf = SafModel {
+            schema_version: "2.1.0".into(),
+            units: "SI".into(),
+            snap_tolerance_m: 0.01,
+            snapped_merges: 0,
+            materials: vec![SafMaterial {
+                id: "M1".into(),
+                name: "CONC_30".into(),
+                mat_type: "Concrete".into(),
+                subtype: None,
+                quality: "C30/35".into(),
+                unit_mass_kg_m3: 2500.0,
+                e_modulus_mpa: 30_000.0,
+                g_modulus_mpa: 12_500.0,
+                poisson: 0.2,
+                thermal_expansion_per_k: 1e-5,
+            }],
+            cross_sections: Vec::new(),
+            point_connections: nodes,
+            curve_members: Vec::new(),
+            surface_members: surfaces,
+            point_supports: supports,
+            load_cases: Vec::new(),
+        };
+        let opts = FeaLoadOptions {
+            beam_udl_kn_m: 0.0,
+            self_weight_factor: 0.0,
+            slab_pressure_kpa: 10.0,
+            nodal_loads: Vec::new(),
+        };
+        let rep = solve_saf_fea(&saf, &opts).expect("Navier square plate solves via Skyline LDLT");
+        assert_eq!(rep.solver_kind, "skyline-ldlt-rcm");
+        assert_eq!(rep.surface_count, 64);
+        // Expected total vertical reaction = q * a^2 = 10 * 36 = 360.0 kN
+        assert!(
+            (rep.total_vertical_reaction_kn - 360.0).abs() < 1e-1,
+            "reaction={}",
+            rep.total_vertical_reaction_kn
+        );
+        // Center deflection matches Navier 2.5271 mm within 3% on 8x8 DKT mesh
+        let center = rep
+            .displacements
+            .iter()
+            .find(|d| d.node == "P_4_4")
+            .unwrap();
+        let w_mm = center.uz_mm.abs();
+        let rel_err = (w_mm - 2.5271).abs() / 2.5271;
+        assert!(
+            rel_err < 0.03,
+            "DKT Navier center deflection w={w_mm:.4} mm vs 2.5271 mm (err={:.2}%)",
+            rel_err * 100.0
+        );
+        // Skyline storage must be substantially sparser than dense upper triangle
+        assert!(rep.skyline_nnz < (rep.free_dofs * rep.free_dofs) / 4);
+    }
+
+    #[test]
+    fn multi_story_split_frame_with_slabs_solves_end_to_end() {
+        use crate::saf::extract_saf_model;
+        use revcraft_bim::{BimModel, Floor, Foundation, Level, StructuralBeam, StructuralColumn};
+        use revcraft_geom::{Vec2, Vec3};
+
+        let mut m = BimModel::new("2-Story Office Coupled Frame+Slab");
+        m.levels.insert(
+            "L1".into(),
+            Level {
+                id: 1,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        m.levels.insert(
+            "L2".into(),
+            Level {
+                id: 2,
+                name: "L2".into(),
+                elevation_m: 3.2,
+            },
+        );
+        m.levels.insert(
+            "Roof".into(),
+            Level {
+                id: 3,
+                name: "Roof".into(),
+                elevation_m: 6.4,
+            },
+        );
+        let cols = [
+            ("Col_A1", 0.0, 0.0),
+            ("Col_B1", 6.0, 0.0),
+            ("Col_C1", 12.0, 0.0),
+            ("Col_A2", 0.0, 8.0),
+            ("Col_B2", 6.0, 8.0),
+            ("Col_C2", 12.0, 8.0),
+        ];
+        for (i, &(name, x, y)) in cols.iter().enumerate() {
+            m.columns.insert(
+                name.into(),
+                StructuralColumn {
+                    id: 10 + i as u64,
+                    name: name.into(),
+                    mark: name.into(),
+                    base_level: "L1".into(),
+                    top_level: Some("Roof".into()),
+                    position: Vec2::new(x, y),
+                    width_m: 0.4,
+                    depth_m: 0.4,
+                    height_m: 6.4,
+                    circular: false,
+                    material: "Concrete".into(),
+                    phase: "New Construction".into(),
+                },
+            );
+        }
+        // Only 2 footings on South edge + Slab_L1/Slab_L2 diaphragm tying North frame!
+        for (i, &(name, x, y)) in [("Ftg_A1", 0.0, 0.0), ("Ftg_B1", 6.0, 0.0)]
+            .iter()
+            .enumerate()
+        {
+            m.foundations.insert(
+                name.into(),
+                Foundation {
+                    id: 20 + i as u64,
+                    name: name.into(),
+                    level: "L1".into(),
+                    position: Vec2::new(x, y),
+                    width_m: 1.6,
+                    length_m: 1.6,
+                    depth_m: 0.6,
+                    material: "Concrete".into(),
+                    phase: "New Construction".into(),
+                },
+            );
+        }
+        m.beams.insert(
+            "Beam_S".into(),
+            StructuralBeam {
+                id: 30,
+                name: "Beam_S".into(),
+                mark: "Beam_S".into(),
+                level: "L1".into(),
+                start: Vec3::new(0.0, 0.0, 3.2),
+                end: Vec3::new(12.0, 0.0, 3.2),
+                width_m: 0.25,
+                depth_m: 0.40,
+                profile: "250x400".into(),
+                material: "Concrete".into(),
+                phase: "New Construction".into(),
+            },
+        );
+        m.beams.insert(
+            "Beam_N".into(),
+            StructuralBeam {
+                id: 31,
+                name: "Beam_N".into(),
+                mark: "Beam_N".into(),
+                level: "L1".into(),
+                start: Vec3::new(0.0, 8.0, 3.2),
+                end: Vec3::new(12.0, 8.0, 3.2),
+                width_m: 0.25,
+                depth_m: 0.40,
+                profile: "250x400".into(),
+                material: "Concrete".into(),
+                phase: "New Construction".into(),
+            },
+        );
+        for (id, name, lvl) in [(40, "Slab_L1", "L1"), (41, "Slab_L2", "L2")] {
+            m.floors.insert(
+                name.into(),
+                Floor {
+                    id,
+                    name: name.into(),
+                    level: lvl.into(),
+                    boundary: vec![
+                        Vec2::new(0.0, 0.0),
+                        Vec2::new(12.0, 0.0),
+                        Vec2::new(12.0, 8.0),
+                        Vec2::new(0.0, 8.0),
+                    ],
+                    thickness_m: 0.25,
+                    assembly_type: "ConcreteSlab".into(),
+                    structural: true,
+                    phase: "New Construction".into(),
+                },
+            );
+        }
+
+        let saf = extract_saf_model(&m, 0.025, "fixed");
+        let rep = solve_saf_fea(&saf, &FeaLoadOptions::default())
+            .expect("multi-story split columns + beams + slabs must solve");
+        // 6 continuous 2-story columns -> 12 sub-columns + 2 continuous beams -> 4 sub-beams = 16
+        assert_eq!(rep.member_count, 16);
+        assert_eq!(rep.surface_count, 2);
+        assert!(rep.total_vertical_reaction_kn > 1000.0);
+        let md = fea_report_to_markdown(&rep);
+        assert!(md.contains("skyline-ldlt-rcm"));
+        assert!(md.contains("Slab_L2"));
     }
 }
