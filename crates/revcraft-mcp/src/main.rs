@@ -7,7 +7,9 @@ use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_markdown,
 };
 use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
+use revcraft_bim::bem::{EnvelopePreset, analyze_model_bem, bem_report_to_markdown};
 use revcraft_bim::mep_network::{analyze_model_mep, mep_report_to_markdown};
+use revcraft_bim::schedule4d::{schedule_report_to_markdown, synthesize_schedule_from_model};
 use revcraft_bim::structural_code::{
     DesignCode, check_model_structural_codes, structural_report_to_markdown,
 };
@@ -171,7 +173,9 @@ pub fn tools_schema() -> Value {
                     "p_delta": { "type": "boolean" },
                     "modes": { "type": "integer" },
                     "lateral_x_kn": { "type": "number" },
-                    "mep": { "type": "string", "enum": ["md", "json"] }
+                    "mep": { "type": "string", "enum": ["md", "json"] },
+                    "schedule4d": { "type": "string", "enum": ["md", "json"] },
+                    "bem": { "type": "string", "enum": ["md", "json"] }
                 }
             }
         },
@@ -386,6 +390,34 @@ fn handle_tool_call(session: &mut Session, params: &Value, roots: &[PathBuf]) ->
                         });
                     }
                 }
+            }
+            if let Some(sched_fmt) = args.get("schedule4d").and_then(Value::as_str) {
+                let cci = args.get("cci").and_then(Value::as_f64).unwrap_or(1.0);
+                match synthesize_schedule_from_model(session.model(), cci) {
+                    Ok(rep) => {
+                        let txt = if sched_fmt == "json" {
+                            serde_json::to_string_pretty(&rep).unwrap_or_default()
+                        } else {
+                            schedule_report_to_markdown(&rep)
+                        };
+                        lines.push(txt);
+                    }
+                    Err(e) => {
+                        return json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("schedule4d error: {e}") }]
+                        });
+                    }
+                }
+            }
+            if let Some(bem_fmt) = args.get("bem").and_then(Value::as_str) {
+                let rep = analyze_model_bem(session.model(), EnvelopePreset::Nycecc2020Zone4A);
+                let txt = if bem_fmt == "json" {
+                    serde_json::to_string_pretty(&rep).unwrap_or_default()
+                } else {
+                    bem_report_to_markdown(&rep)
+                };
+                lines.push(txt);
             }
             if args.get("lint").and_then(Value::as_bool).unwrap_or(false) || lines.is_empty() {
                 let obs = session.observe(0.0, true);

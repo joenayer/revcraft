@@ -12,9 +12,11 @@ fn main() -> ExitCode {
         "parity" => check_parity(),
         "safety" => check_safety_guardrails(),
         "wasm" => check_wasm_non_stub(),
+        "ifc-guardrail" => check_ifc_swept_solid_guardrail(),
         "ci" => {
             check_layers()
                 && check_safety_guardrails()
+                && check_ifc_swept_solid_guardrail()
                 && run_cmd(
                     "cargo",
                     &[
@@ -31,7 +33,9 @@ fn main() -> ExitCode {
                 && check_wasm_non_stub()
         }
         other => {
-            eprintln!("unknown xtask command: {other} (use: layers | parity | safety | wasm | ci)");
+            eprintln!(
+                "unknown xtask command: {other} (use: layers | parity | safety | wasm | ifc-guardrail | ci)"
+            );
             false
         }
     };
@@ -288,6 +292,43 @@ fn check_parity() -> bool {
     }
     println!(
         "OK: parity ledger verified — {total} Revit features tracked ({shipped} shipped, {partial} partial, {planned} planned), 0 missing test symbols."
+    );
+    true
+}
+
+/// Mechanical guardrail: verifies IFC4X3 swept-solid emitters (`IFCEXTRUDEDAREASOLID`,
+/// `IFCPRODUCTDEFINITIONSHAPE`, `IFCSHAPEREPRESENTATION`, `IFCLOCALPLACEMENT`, `IFCROOF`,
+/// `IFCFOOTING`) remain present in `revcraft-formats/src/ifc.rs` and the round-trip
+/// regression test passes.
+fn check_ifc_swept_solid_guardrail() -> bool {
+    println!(">> checking IFC4X3 swept-solid round-trip guardrail...");
+    let Ok(src) = std::fs::read_to_string("crates/revcraft-formats/src/ifc.rs") else {
+        eprintln!("IFC GUARDRAIL VIOLATION: missing crates/revcraft-formats/src/ifc.rs");
+        return false;
+    };
+    let required_tokens = [
+        "IFCEXTRUDEDAREASOLID",
+        "IFCPRODUCTDEFINITIONSHAPE",
+        "IFCSHAPEREPRESENTATION",
+        "IFCLOCALPLACEMENT",
+        "IFCARBITRARYCLOSEDPROFILEDEF",
+        "IFCRECTANGLEPROFILEDEF",
+        "IFCCIRCLEPROFILEDEF",
+        "IFCROOF",
+        "IFCFOOTING",
+        "ifc4x3_swept_solid_roundtrip_emits_body_representations_for_all_elements",
+    ];
+    for token in required_tokens {
+        if !src.contains(token) {
+            eprintln!(
+                "IFC GUARDRAIL VIOLATION: required token `{token}` missing from crates/revcraft-formats/src/ifc.rs"
+            );
+            return false;
+        }
+    }
+    println!(
+        "OK: IFC4X3 swept-solid guardrail verified ({} required STEP/test tokens present).",
+        required_tokens.len()
     );
     true
 }

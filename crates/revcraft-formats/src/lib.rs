@@ -7,6 +7,7 @@ pub mod glb;
 pub mod ifc;
 pub mod pdf;
 pub mod png_render;
+pub mod pointcloud;
 pub mod rvt_cfb;
 pub mod saf;
 pub mod saf_xlsx;

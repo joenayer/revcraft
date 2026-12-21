@@ -1,0 +1,1198 @@
+/* RevCraft 2026 — Autodesk Revit-Authentic BIM Workstation Stylesheet
+ * Clean-room visual architecture: Light Theme (default) + Dark Theme toggle.
+ */
+
+:root {
+  /* Revit Light Theme (Classic Autodesk 2025/2026) */
+  --chrome-bg: #e6e8ec;
+  --chrome-bg-2: #f1f2f5;
+  --ribbon-bg: #f6f7f9;
+  --ribbon-hover: #dce8f8;
+  --ribbon-active: #c2dcf7;
+  --ribbon-border: #c8ccd2;
+  --ribbon-sep: #d4d7dc;
+  --options-bg: #e9eff7;
+  --options-border: #c5d1e0;
+  --panel-bg: #f5f6f8;
+  --panel-header: #e1e4e9;
+  --grid-bg: #ffffff;
+  --grid-group: #e9ecf0;
+  --grid-line: #dcdfe4;
+  --fg: #1b1e23;
+  --fg-muted: #5a6270;
+  --fg-dim: #7c8594;
+  --revit-blue: #0067b8;
+  --revit-blue-hover: #005499;
+  --revit-sel: #0066cc;
+  --revit-sel-bg: #d9ebff;
+  --ctx-green-bg: #e3f3e8;
+  --ctx-green-border: #218838;
+  --ctx-green-fg: #145c25;
+  --tab-bar-bg: #dfe2e7;
+  --tab-inactive: #e9ebef;
+  --tab-active: #ffffff;
+  --vcb-bg: #f0f2f5;
+  --status-bg: #e4e7ec;
+  --input-bg: #ffffff;
+  --input-border: #bfc5ce;
+  --ok: #16803c;
+  --warn: #b45309;
+  --err: #c81e1e;
+  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.12);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.18);
+  --font-ui: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", Roboto, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+body.theme-dark {
+  /* Revit 2025/2026 Dark Theme */
+  --chrome-bg: #1e2126;
+  --chrome-bg-2: #252930;
+  --ribbon-bg: #2b2f37;
+  --ribbon-hover: #364152;
+  --ribbon-active: #264f78;
+  --ribbon-border: #3d434e;
+  --ribbon-sep: #3d434e;
+  --options-bg: #232a35;
+  --options-border: #384354;
+  --panel-bg: #242830;
+  --panel-header: #1d2026;
+  --grid-bg: #20242b;
+  --grid-group: #2a2f38;
+  --grid-line: #343a45;
+  --fg: #e6e9ef;
+  --fg-muted: #9aa3b2;
+  --fg-dim: #737c8c;
+  --revit-blue: #1877cc;
+  --revit-blue-hover: #2188e5;
+  --revit-sel: #4da3ff;
+  --revit-sel-bg: #1e3a5f;
+  --ctx-green-bg: #1c3626;
+  --ctx-green-border: #2da44e;
+  --ctx-green-fg: #7ee787;
+  --tab-bar-bg: #1c1f24;
+  --tab-inactive: #252930;
+  --tab-active: #2e333c;
+  --vcb-bg: #23272e;
+  --status-bg: #1b1e23;
+  --input-bg: #181b20;
+  --input-border: #434a57;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --err: #f85149;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--chrome-bg);
+  color: var(--fg);
+  font: 11.5px/1.35 var(--font-ui);
+  user-select: none;
+}
+
+/* ==================== WORKSTATION SHELL ==================== */
+.workstation {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+/* 1. Title Bar + Quick Access Toolbar (QAT) */
+.titlebar {
+  height: 30px;
+  min-height: 30px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+.app-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 2px;
+  cursor: pointer;
+}
+.app-logo-mark {
+  width: 20px;
+  height: 20px;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #0078d4 0%, #004e8c 100%);
+  color: #fff;
+  font-weight: 800;
+  font-size: 13px;
+  display: grid;
+  place-items: center;
+  letter-spacing: -0.04em;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.28);
+}
+
+.qat {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-right: 6px;
+  border-right: 1px solid var(--ribbon-sep);
+}
+.qat-btn {
+  width: 24px;
+  height: 22px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  border-radius: 2px;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+}
+.qat-btn:hover { background: var(--ribbon-hover); border-color: var(--options-border); }
+.qat-btn.active { background: var(--ribbon-active); border-color: var(--revit-blue); }
+.qat-btn:disabled { opacity: 0.35; cursor: default; }
+.qat-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.6; }
+
+.title-center {
+  flex: 1;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 8px;
+}
+.title-center strong { font-weight: 600; }
+.title-center .title-view { color: var(--fg-muted); }
+
+.infocenter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.search-box {
+  display: flex;
+  align-items: center;
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  height: 21px;
+  padding: 0 6px;
+  width: 170px;
+}
+.search-box input {
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--fg);
+  font: 11px var(--font-ui);
+  width: 100%;
+}
+.theme-pill {
+  height: 21px;
+  padding: 0 8px;
+  border: 1px solid var(--input-border);
+  background: var(--chrome-bg-2);
+  color: var(--fg);
+  border-radius: 2px;
+  font: 11px var(--font-ui);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.theme-pill:hover { background: var(--ribbon-hover); }
+.version-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--revit-blue);
+  background: var(--revit-sel-bg);
+  padding: 2px 6px;
+  border-radius: 2px;
+}
+
+/* 2. Ribbon Tab Strip */
+.ribbon-tabs {
+  height: 24px;
+  min-height: 24px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: flex-end;
+  padding: 0 6px 0 0;
+  gap: 1px;
+}
+
+.rtab-file {
+  height: 24px;
+  padding: 0 16px;
+  background: var(--revit-blue);
+  color: #ffffff;
+  border: 0;
+  font: 600 11.5px var(--font-ui);
+  cursor: pointer;
+  margin-right: 4px;
+}
+.rtab-file:hover { background: var(--revit-blue-hover); }
+
+.rtab {
+  height: 23px;
+  padding: 0 11px;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 2px 2px 0 0;
+  font: 400 11.5px var(--font-ui);
+  cursor: pointer;
+  position: relative;
+  top: 1px;
+}
+.rtab:hover { background: var(--chrome-bg-2); }
+.rtab.active {
+  background: var(--ribbon-bg);
+  border-color: var(--ribbon-border);
+  border-bottom: 1px solid var(--ribbon-bg);
+  font-weight: 600;
+  color: var(--revit-blue);
+}
+.rtab.contextual {
+  background: var(--ctx-green-bg);
+  color: var(--ctx-green-fg);
+  border-top: 2px solid var(--ctx-green-border);
+  font-weight: 600;
+  display: none;
+}
+.rtab.contextual.visible { display: inline-flex; align-items: center; }
+.rtab.contextual.active {
+  border-left-color: var(--ctx-green-border);
+  border-right-color: var(--ctx-green-border);
+  border-bottom: 1px solid var(--ribbon-bg);
+}
+
+/* 3. Ribbon Body */
+.ribbon-body {
+  height: 82px;
+  min-height: 82px;
+  background: var(--ribbon-bg);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: stretch;
+  padding: 3px 6px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.rpanel {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 0 7px 2px;
+  border-right: 1px solid var(--ribbon-sep);
+  flex-shrink: 0;
+}
+.rpanel:last-child { border-right: 0; }
+
+.rpanel-tools {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  flex: 1;
+}
+.rpanel-label {
+  text-align: center;
+  font-size: 10px;
+  color: var(--fg-muted);
+  padding-top: 1px;
+  white-space: nowrap;
+}
+
+.rbtn-lg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  min-width: 46px;
+  max-width: 68px;
+  height: 62px;
+  padding: 3px 4px 2px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  color: var(--fg);
+  cursor: pointer;
+  font: 10.5px/1.15 var(--font-ui);
+  text-align: center;
+  gap: 3px;
+}
+.rbtn-lg:hover { background: var(--ribbon-hover); border-color: var(--options-border); }
+.rbtn-lg.active { background: var(--ribbon-active); border-color: var(--revit-blue); }
+.rbtn-lg svg { width: 28px; height: 28px; flex-shrink: 0; }
+
+.rstack {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  justify-content: flex-start;
+}
+.rbtn-sm {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  color: var(--fg);
+  cursor: pointer;
+  font: 11px var(--font-ui);
+  white-space: nowrap;
+}
+.rbtn-sm:hover { background: var(--ribbon-hover); border-color: var(--options-border); }
+.rbtn-sm.active { background: var(--ribbon-active); border-color: var(--revit-blue); }
+.rbtn-sm svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+/* 4. Options Bar (Revit Signature Blue-Gray Strip) */
+.options-bar {
+  height: 26px;
+  min-height: 26px;
+  background: var(--options-bg);
+  border-bottom: 1px solid var(--options-border);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 10px;
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.opt-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.opt-label { color: var(--fg-muted); font-weight: 500; }
+.opt-sep { width: 1px; height: 14px; background: var(--options-border); }
+.opt-select, .opt-input {
+  height: 19px;
+  background: var(--input-bg);
+  color: var(--fg);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  font: 11px var(--font-ui);
+  padding: 0 5px;
+}
+.opt-input.num { width: 58px; font-family: var(--font-mono); }
+.opt-btn {
+  height: 19px;
+  padding: 0 8px;
+  background: var(--revit-blue);
+  color: #fff;
+  border: 0;
+  border-radius: 2px;
+  font: 600 10.5px var(--font-ui);
+  cursor: pointer;
+}
+.opt-btn:hover { background: var(--revit-blue-hover); }
+.opt-btn.secondary {
+  background: var(--chrome-bg-2);
+  color: var(--fg);
+  border: 1px solid var(--input-border);
+  font-weight: 500;
+}
+.opt-hint { color: var(--revit-blue); font-weight: 600; }
+
+/* ==================== MAIN WORKSPACE BODY ==================== */
+.workspace-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Left Dock: Properties Palette + Project Browser */
+.left-dock {
+  width: 286px;
+  min-width: 220px;
+  max-width: 460px;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+  border-right: 1px solid var(--ribbon-border);
+  min-height: 0;
+  flex-shrink: 0;
+}
+
+.dock-resizer {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  flex-shrink: 0;
+  margin-left: -2px;
+  z-index: 10;
+}
+.dock-resizer:hover { background: var(--revit-blue); opacity: 0.4; }
+
+.dock-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.dock-pane.props-pane { flex: 54 1 0; border-bottom: 2px solid var(--ribbon-border); }
+.dock-pane.browser-pane { flex: 46 1 0; }
+
+.dock-title {
+  height: 22px;
+  min-height: 22px;
+  background: var(--panel-header);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.dock-title .badge-sm {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+/* Type Selector (Iconic Revit Card) */
+.type-selector-wrap {
+  padding: 6px;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.type-selector {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--grid-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  padding: 5px 7px;
+  cursor: pointer;
+}
+.type-selector:hover { border-color: var(--revit-blue); }
+.type-swatch {
+  width: 30px;
+  height: 30px;
+  border-radius: 2px;
+  border: 1px solid var(--ribbon-border);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--chrome-bg-2);
+}
+.type-info { flex: 1; min-width: 0; }
+.type-family { font-size: 11.5px; font-weight: 700; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.type-name { font-size: 10.5px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.type-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.type-filter {
+  flex: 1;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  background: var(--grid-bg);
+  border: 1px solid var(--grid-line);
+  padding: 2px 6px;
+  border-radius: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.btn-edit-type {
+  height: 20px;
+  padding: 0 8px;
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--input-border);
+  color: var(--fg);
+  border-radius: 2px;
+  font: 10.5px var(--font-ui);
+  cursor: pointer;
+}
+.btn-edit-type:hover { background: var(--ribbon-hover); border-color: var(--revit-blue); }
+
+/* Properties Grid */
+.props-scroll {
+  flex: 1;
+  overflow-y: auto;
+  background: var(--grid-bg);
+}
+.pgroup-head {
+  background: var(--grid-group);
+  border-bottom: 1px solid var(--grid-line);
+  padding: 3px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.pgroup-box {
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--fg-dim);
+  background: var(--grid-bg);
+  display: inline-grid;
+  place-items: center;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--fg);
+}
+.prow {
+  display: grid;
+  grid-template-columns: 118px 1fr;
+  border-bottom: 1px solid var(--grid-line);
+  min-height: 21px;
+  align-items: stretch;
+}
+.pkey {
+  padding: 3px 6px;
+  border-right: 1px solid var(--grid-line);
+  color: var(--fg-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pval {
+  padding: 2px 6px;
+  color: var(--fg);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pval input.p-edit {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--revit-blue);
+  font: 600 11px var(--font-mono);
+  padding: 1px 3px;
+  outline: none;
+}
+.pval input.p-edit:hover { border-color: var(--input-border); background: var(--input-bg); }
+.pval input.p-edit:focus { border-color: var(--revit-blue); background: var(--input-bg); }
+.props-footer {
+  padding: 5px 6px;
+  background: var(--panel-bg);
+  border-top: 1px solid var(--ribbon-border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Project Browser Tree */
+.browser-scroll {
+  flex: 1;
+  overflow-y: auto;
+  background: var(--grid-bg);
+  padding: 4px 0;
+}
+.tree-node {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding-right: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--fg);
+}
+.tree-node:hover { background: var(--ribbon-hover); }
+.tree-node.active-view { font-weight: 700; color: var(--revit-blue); }
+.tree-node.selected { background: var(--revit-sel-bg); color: var(--revit-blue); font-weight: 600; }
+.tree-toggle {
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--fg-dim);
+  background: var(--grid-bg);
+  display: inline-grid;
+  place-items: center;
+  font-size: 9px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.tree-spacer { width: 11px; flex-shrink: 0; }
+.tree-icon { width: 13px; height: 13px; flex-shrink: 0; color: var(--fg-muted); }
+.tree-count { margin-left: auto; font-size: 10px; color: var(--fg-dim); font-family: var(--font-mono); }
+
+/* ==================== CENTER VIEWPORT AREA ==================== */
+.center-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--tab-bar-bg);
+}
+
+/* Document View Tabs */
+.doc-tabs {
+  height: 25px;
+  min-height: 25px;
+  background: var(--tab-bar-bg);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: flex-end;
+  padding: 0 4px;
+  gap: 2px;
+  overflow-x: auto;
+}
+.dtab {
+  height: 22px;
+  padding: 0 8px 0 9px;
+  background: var(--tab-inactive);
+  border: 1px solid var(--ribbon-border);
+  border-bottom: 0;
+  border-radius: 3px 3px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  position: relative;
+  top: 1px;
+}
+.dtab:hover { background: var(--chrome-bg-2); color: var(--fg); }
+.dtab.active {
+  background: var(--tab-active);
+  color: var(--fg);
+  font-weight: 600;
+  border-top: 2px solid var(--revit-blue);
+  border-bottom: 1px solid var(--tab-active);
+}
+.dtab-close {
+  font-size: 12px;
+  line-height: 1;
+  color: var(--fg-dim);
+  padding: 0 2px;
+  border-radius: 2px;
+}
+.dtab-close:hover { background: rgba(200,30,30,0.15); color: var(--err); }
+.doc-tabs-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-bottom: 2px;
+}
+
+/* Viewport Stage (supports single view OR Tiled 3D + 2D) */
+.viewport-container {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+  background: var(--grid-bg);
+}
+.viewport-container.tiled .pane-3d { flex: 1; border-right: 2px solid var(--ribbon-border); }
+.viewport-container.tiled .pane-secondary { display: flex !important; flex: 1; }
+
+.pane-3d {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.pane-3d.hidden { display: none; }
+
+canvas#viewport {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: default;
+}
+canvas#viewport.sketch-mode { cursor: crosshair; }
+canvas#viewport.orbiting { cursor: grabbing; }
+
+/* Secondary Pane (2D SVG / Schedules / Reports / Script) */
+.pane-secondary {
+  display: none;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--grid-bg);
+}
+.pane-secondary.active { display: flex; }
+
+.svg-viewport {
+  flex: 1;
+  overflow: auto;
+  background: #e5e7eb;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+body.theme-dark .svg-viewport { background: #181b20; }
+.svg-viewport svg {
+  max-width: 100%;
+  max-height: 100%;
+  height: auto;
+  background: #ffffff;
+  box-shadow: var(--shadow-md);
+  border: 1px solid #cbd5e1;
+}
+
+/* Revit Schedule / Engineering Report View */
+.report-viewport {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 20px;
+  background: var(--grid-bg);
+  color: var(--fg);
+  user-select: text;
+}
+.revit-sched-header {
+  border: 2px solid var(--fg);
+  border-bottom: 0;
+  padding: 8px 12px;
+  background: var(--grid-group);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.revit-sched-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.revit-sched-sub { font-size: 11px; color: var(--fg-muted); }
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.kpi-card {
+  background: var(--panel-bg);
+  border: 1px solid var(--ribbon-border);
+  border-left: 3px solid var(--revit-blue);
+  padding: 8px 10px;
+  border-radius: 2px;
+}
+.kpi-card.ok { border-left-color: var(--ok); }
+.kpi-card.warn { border-left-color: var(--warn); }
+.kpi-card.err { border-left-color: var(--err); }
+.kpi-label { font-size: 10px; text-transform: uppercase; color: var(--fg-muted); letter-spacing: 0.04em; }
+.kpi-val { font-size: 16px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; }
+.kpi-note { font-size: 10.5px; color: var(--fg-muted); margin-top: 2px; }
+
+table.revit-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  border: 2px solid var(--fg);
+  margin-bottom: 16px;
+}
+table.revit-table th {
+  background: var(--grid-group);
+  border: 1px solid var(--ribbon-border);
+  padding: 5px 8px;
+  text-align: left;
+  font-weight: 700;
+  font-size: 11px;
+}
+table.revit-table td {
+  border: 1px solid var(--grid-line);
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+table.revit-table tr:nth-child(even) td { background: rgba(128, 138, 155, 0.04); }
+table.revit-table td.txt { font-family: var(--font-ui); }
+.pill-pass { display: inline-block; padding: 1px 6px; border-radius: 2px; background: rgba(22,128,60,0.14); color: var(--ok); font-weight: 700; font-size: 10px; }
+.pill-fail { display: inline-block; padding: 1px 6px; border-radius: 2px; background: rgba(200,30,30,0.14); color: var(--err); font-weight: 700; font-size: 10px; }
+.pill-crit { display: inline-block; padding: 1px 6px; border-radius: 2px; background: rgba(200,30,30,0.14); color: var(--err); font-weight: 700; font-size: 10px; }
+
+/* ==================== 3D VIEWCUBE (AUTHENTIC AUTODESK) ==================== */
+.viewcube-wrap {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  width: 104px;
+  height: 116px;
+  pointer-events: none;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.vc-home {
+  pointer-events: auto;
+  align-self: flex-start;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--ribbon-border);
+  background: rgba(255,255,255,0.88);
+  color: #2b303a;
+  border-radius: 3px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  margin-bottom: -8px;
+  box-shadow: var(--shadow-sm);
+}
+body.theme-dark .vc-home { background: rgba(40,45,54,0.9); color: #e6e9ef; }
+.vc-home:hover { background: var(--revit-blue); color: #fff; border-color: var(--revit-blue); }
+
+.vc-scene {
+  width: 64px;
+  height: 64px;
+  perspective: 260px;
+  pointer-events: auto;
+  margin-top: 8px;
+}
+.vc-cube {
+  width: 64px;
+  height: 64px;
+  position: relative;
+  transform-style: preserve-3d;
+  transition: transform 0.06s linear;
+}
+.vc-face {
+  position: absolute;
+  width: 64px;
+  height: 64px;
+  border: 1.5px solid #8c96a4;
+  background: linear-gradient(145deg, rgba(244,246,249,0.94), rgba(215,221,230,0.92));
+  color: #252b36;
+  font: 700 10px var(--font-ui);
+  letter-spacing: 0.05em;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  backface-visibility: hidden;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.5);
+}
+body.theme-dark .vc-face {
+  background: linear-gradient(145deg, rgba(64,71,84,0.94), rgba(45,50,60,0.94));
+  color: #e6e9ef;
+  border-color: #6b7688;
+}
+.vc-face:hover {
+  background: var(--revit-sel-bg);
+  color: var(--revit-blue);
+  border-color: var(--revit-blue);
+}
+.vc-front  { transform: rotateY(0deg) translateZ(32px); }
+.vc-back   { transform: rotateY(180deg) translateZ(32px); }
+.vc-right  { transform: rotateY(90deg) translateZ(32px); }
+.vc-left   { transform: rotateY(-90deg) translateZ(32px); }
+.vc-top    { transform: rotateX(90deg) translateZ(32px); }
+.vc-bottom { transform: rotateX(-90deg) translateZ(32px); }
+
+.vc-compass {
+  width: 90px;
+  height: 22px;
+  margin-top: 6px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(120, 132, 150, 0.55);
+  position: relative;
+  font: 700 9px var(--font-ui);
+  color: var(--fg-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 5px;
+}
+
+/* Floating Revit Navigation Bar (Right edge under ViewCube) */
+.nav-bar {
+  position: absolute;
+  top: 134px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: rgba(245, 246, 248, 0.9);
+  border: 1px solid var(--ribbon-border);
+  border-radius: 3px;
+  padding: 3px;
+  box-shadow: var(--shadow-sm);
+  z-index: 15;
+}
+body.theme-dark .nav-bar { background: rgba(36, 40, 48, 0.9); }
+.nav-btn {
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  border-radius: 2px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+}
+.nav-btn:hover { background: var(--ribbon-hover); border-color: var(--options-border); }
+.nav-btn.active { background: var(--ribbon-active); border-color: var(--revit-blue); }
+.nav-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.6; }
+
+/* Hover Tooltip & Sketch Dimension HUD */
+.viewport-hud-pill {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--ribbon-border);
+  border-left: 3px solid var(--revit-blue);
+  padding: 4px 10px;
+  border-radius: 2px;
+  font-size: 11px;
+  color: var(--fg);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  z-index: 12;
+  display: none;
+}
+body.theme-dark .viewport-hud-pill { background: rgba(30, 34, 42, 0.92); }
+.viewport-hud-pill.visible { display: block; }
+
+/* ==================== VIEW CONTROL BAR (BOTTOM OF VIEWPORT) ==================== */
+.view-control-bar {
+  height: 24px;
+  min-height: 24px;
+  background: var(--vcb-bg);
+  border-top: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 11px;
+  position: relative;
+}
+.vcb-btn {
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  border-radius: 2px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: 11px var(--font-ui);
+}
+.vcb-btn:hover { background: var(--ribbon-hover); border-color: var(--options-border); }
+.vcb-btn.active { background: var(--ribbon-active); border-color: var(--revit-blue); color: var(--revit-blue); font-weight: 600; }
+.vcb-sep { width: 1px; height: 13px; background: var(--ribbon-sep); margin: 0 2px; }
+.vcb-select {
+  height: 19px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  font: 600 11px var(--font-ui);
+  cursor: pointer;
+  padding: 0 4px;
+  border-radius: 2px;
+}
+.vcb-select:hover { background: var(--ribbon-hover); border-color: var(--options-border); }
+
+/* Collapsible Script / DSL Drawer (Optional Power-User / AI Agent Console) */
+.script-drawer {
+  height: 210px;
+  min-height: 120px;
+  border-top: 2px solid var(--ribbon-border);
+  background: var(--panel-bg);
+  display: none;
+  flex-direction: column;
+}
+.script-drawer.open { display: flex; }
+.script-drawer-head {
+  height: 24px;
+  background: var(--panel-header);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.script-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 340px;
+}
+textarea#script {
+  width: 100%;
+  height: 100%;
+  resize: none;
+  border: 0;
+  border-right: 1px solid var(--ribbon-border);
+  outline: 0;
+  padding: 8px 10px;
+  background: var(--grid-bg);
+  color: var(--fg);
+  font: 11.5px/1.45 var(--font-mono);
+  tab-size: 2;
+  user-select: text;
+}
+pre#readout {
+  margin: 0;
+  height: 100%;
+  overflow: auto;
+  padding: 8px 10px;
+  background: var(--chrome-bg-2);
+  color: var(--fg);
+  font: 11px/1.4 var(--font-mono);
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+/* ==================== STATUS BAR ==================== */
+.statusbar {
+  height: 23px;
+  min-height: 23px;
+  background: var(--status-bg);
+  border-top: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.status-prompt {
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+}
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  background: var(--ok);
+  margin-right: 4px;
+}
+.status-dot.err { background: var(--err); }
+.sel-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  background: var(--grid-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+/* ==================== BACKSTAGE FILE MENU & MODALS ==================== */
+.backstage {
+  position: fixed;
+  top: 54px;
+  left: 0;
+  width: 310px;
+  background: var(--panel-bg);
+  border: 1px solid var(--ribbon-border);
+  box-shadow: var(--shadow-md);
+  z-index: 100;
+  display: none;
+  flex-direction: column;
+}
+.backstage.open { display: flex; }
+.bs-section { padding: 6px 10px 3px; font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--fg-dim); letter-spacing: 0.05em; }
+.bs-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 14px;
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  font: 12px var(--font-ui);
+  cursor: pointer;
+  text-align: left;
+}
+.bs-item:hover { background: var(--ribbon-hover); color: var(--revit-blue); }
+.bs-item .bs-ext { font-size: 10.5px; color: var(--fg-muted); font-family: var(--font-mono); }
+.bs-divider { height: 1px; background: var(--ribbon-border); margin: 4px 0; }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.42);
+  display: none;
+  place-items: center;
+  z-index: 200;
+}
+.modal-backdrop.open { display: grid; }
+.modal-box {
+  width: 520px;
+  max-width: 92vw;
+  background: var(--panel-bg);
+  border: 1px solid var(--ribbon-border);
+  box-shadow: var(--shadow-md);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.modal-head {
+  height: 30px;
+  background: var(--panel-header);
+  border-bottom: 1px solid var(--ribbon-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  font-weight: 600;
+  font-size: 12px;
+}
+.modal-body { padding: 14px; font-size: 12px; }
+.modal-foot {
+  padding: 8px 14px;
+  background: var(--chrome-bg-2);
+  border-top: 1px solid var(--ribbon-border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

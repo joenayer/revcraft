@@ -3,199 +3,287 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RevCraft — Browser WASM BIM Viewer</title>
-  <style>
-    :root {
-      --bg: #0d1117;
-      --panel: #161b22;
-      --border: #30363d;
-      --fg: #e6edf3;
-      --muted: #8b949e;
-      --accent: #3b82f6;
-      --ok: #22c55e;
-      --err: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0; height: 100%; background: var(--bg); color: var(--fg);
-      font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif;
-      overflow: hidden;
-    }
-    .app {
-      display: grid;
-      grid-template-columns: 370px 1fr 270px;
-      grid-template-rows: 44px 1fr 28px;
-      height: 100vh;
-    }
-    header {
-      grid-column: 1 / -1;
-      display: flex; align-items: center; gap: 8px;
-      padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
-    }
-    header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
-    header .badge {
-      font-size: 11px; padding: 2px 7px; border-radius: 999px;
-      background: #1f2937; color: #93c5fd; border: 1px solid #374151;
-    }
-    .spacer { flex: 1; }
-    button {
-      background: #21262d; color: var(--fg); border: 1px solid var(--border);
-      padding: 4px 9px; border-radius: 6px; cursor: pointer; font-size: 12px;
-    }
-    button:hover { background: #30363d; }
-    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-    button.primary:hover { background: #2563eb; }
-    button.tab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
-    aside {
-      display: flex; flex-direction: column;
-      background: var(--panel); border-right: 1px solid var(--border);
-      min-height: 0;
-    }
-    aside.inspector {
-      border-right: 0; border-left: 1px solid var(--border);
-    }
-    .pane-head {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 8px 12px; border-bottom: 1px solid var(--border);
-      font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
-    }
-    textarea#script {
-      flex: 1; width: 100%; resize: none; border: 0; outline: 0;
-      padding: 12px; background: #0d1117; color: #d2e3fc;
-      font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      tab-size: 2;
-    }
-    pre#readout {
-      margin: 0; height: 190px; overflow: auto;
-      padding: 10px 12px; background: #0b0f14; border-top: 1px solid var(--border);
-      font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      color: #a7f3d0; white-space: pre-wrap;
-    }
-    main {
-      position: relative; min-width: 0; min-height: 0;
-      display: flex; flex-direction: column;
-    }
-    .view-bar {
-      display: flex; align-items: center; gap: 6px;
-      padding: 6px 10px; background: #11161d; border-bottom: 1px solid var(--border);
-    }
-    .view-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
-    canvas#viewport { display: block; width: 100%; height: 100%; cursor: grab; }
-    canvas#viewport:active { cursor: grabbing; }
-    #svg-stage {
-      display: none; width: 100%; height: 100%; overflow: auto;
-      background: #1b2028; padding: 14px; align-items: center; justify-content: center;
-    }
-    #svg-stage.active { display: flex; }
-    #svg-stage svg { max-width: 100%; max-height: 100%; height: auto; box-shadow: 0 6px 24px rgba(0,0,0,0.45); }
-    .hud {
-      position: absolute; top: 10px; right: 12px; display: flex; gap: 6px;
-    }
-    .inspector-body {
-      flex: 1; overflow: auto; padding: 12px;
-      font-size: 12px; color: var(--fg);
-    }
-    .prop-empty { color: var(--muted); font-size: 12px; line-height: 1.5; }
-    .prop-title { font-size: 14px; font-weight: 600; margin: 0 0 4px; color: #93c5fd; }
-    .prop-cat { font-size: 11px; color: var(--muted); margin-bottom: 10px; }
-    .prop-grid {
-      display: grid; grid-template-columns: 100px 1fr; gap: 5px 8px;
-      border-top: 1px solid var(--border); padding-top: 8px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px;
-    }
-    .prop-k { color: var(--muted); }
-    .prop-v { color: var(--fg); word-break: break-word; }
-    footer {
-      grid-column: 1 / -1;
-      display: flex; align-items: center; gap: 16px;
-      padding: 0 12px; background: var(--panel); border-top: 1px solid var(--border);
-      font-size: 11.5px; color: var(--muted);
-    }
-    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ok); }
-    .dot.err { background: var(--err); }
-    label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
-  </style>
+  <title>RevCraft 2026 — BIM Workstation</title>
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="app">
-    <header>
-      <h1>RevCraft</h1>
-      <span class="badge">@revcraft/wasm v0.5.0</span>
-      <span class="spacer"></span>
-      <button id="btn-eval" class="primary">Evaluate (Ctrl+Enter)</button>
-      <button id="btn-fea">3D FEA &amp; Rebar</button>
-      <button id="btn-design">EC2 / ACI 318</button>
-      <button id="btn-ifc">Export .ifc</button>
-      <button id="btn-xlsx">Export SAF .xlsx</button>
-      <button id="btn-glb">Export .glb</button>
-      <button id="btn-pdf">Export .pdf</button>
+  <div class="workstation">
+    <!-- 1. TITLE BAR + QUICK ACCESS TOOLBAR (QAT) -->
+    <header class="titlebar">
+      <div class="app-logo" id="btn-logo" title="RevCraft 2026 (v0.8.0)">
+        <span class="app-logo-mark">R</span>
+      </div>
+
+      <div class="qat">
+        <button class="qat-btn" id="qat-open" title="Open Sample / File Menu">
+          <svg viewBox="0 0 16 16"><path d="M2 4h4l1.5 2H14v7H2z"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-save" title="Save RevCraft-Pipe (.rcp)">
+          <svg viewBox="0 0 16 16"><path d="M3 2h8l2 2v10H3z"/><path d="M5 2v4h5V2M5 10h6v4H5z"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-undo" title="Undo (Ctrl+Z)" disabled>
+          <svg viewBox="0 0 16 16"><path d="M6 4L2.5 7.5 6 11"/><path d="M3 7.5h7a3.5 3.5 0 0 1 0 7H8"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-redo" title="Redo (Ctrl+Y)" disabled>
+          <svg viewBox="0 0 16 16"><path d="M10 4l3.5 3.5L10 11"/><path d="M13 7.5H6a3.5 3.5 0 0 0 0 7h2"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-3d" title="Default 3D View ({3D})">
+          <svg viewBox="0 0 16 16"><path d="M8 2l5.5 3.2v5.6L8 14l-5.5-3.2V5.2z"/><path d="M8 8.4L13.5 5.2M8 8.4L2.5 5.2M8 8.4V14"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-section" title="Section A-A (HLR)">
+          <svg viewBox="0 0 16 16"><circle cx="4.5" cy="4.5" r="2.2"/><path d="M4.5 6.7v6.8M4.5 13.5h6"/><path d="M10.5 11.5l2 2-2 2"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-thin" title="Thin Lines (TL)">
+          <svg viewBox="0 0 16 16"><path d="M2 5h12" stroke-width="2.4"/><path d="M2 10.5h12" stroke-width="1"/></svg>
+        </button>
+        <button class="qat-btn" id="qat-tile" title="Tile Views — 3D + 2D Split (WT)">
+          <svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="5" height="11"/><rect x="9" y="2.5" width="5" height="11"/></svg>
+        </button>
+      </div>
+
+      <div class="title-center" id="window-title">
+        <strong>RevCraft 2026</strong> — <span id="title-proj">Brooklyn Studio Hub.rcp</span> — <span class="title-view" id="title-view">[3D View: {3D}]</span>
+      </div>
+
+      <div class="infocenter">
+        <div class="search-box" title="Quick find element by name or category">
+          <input type="text" id="quick-search" placeholder="Find element or command..." />
+        </div>
+        <button class="theme-pill" id="btn-theme" title="Toggle Revit Light / Dark Theme">☀ Light</button>
+        <span class="version-tag" title="RevCraft Engine &amp; WASM v0.8.0">v0.8.0</span>
+      </div>
     </header>
 
-    <aside>
-      <div class="pane-head">
-        <span>RevCraft-Pipe BIM Script</span>
-        <span>Meters · Z-Up</span>
-      </div>
-      <textarea id="script" spellcheck="false">project("RevCraft Wave 5 Atrium", number="RC-050", unit="m")
-level("L1", 0.0)
-level("L2", 3.6)
-level("L3", 7.2)
+    <!-- 2. RIBBON TAB STRIP -->
+    <nav class="ribbon-tabs" id="ribbon-tabs">
+      <button class="rtab-file" id="btn-file">File</button>
+      <button class="rtab active" data-rtab="architecture">Architecture</button>
+      <button class="rtab" data-rtab="structure">Structure</button>
+      <button class="rtab" data-rtab="systems">Systems</button>
+      <button class="rtab" data-rtab="insert">Insert</button>
+      <button class="rtab" data-rtab="annotate">Annotate</button>
+      <button class="rtab" data-rtab="analyze">Analyze</button>
+      <button class="rtab" data-rtab="view">View</button>
+      <button class="rtab" data-rtab="manage">Manage</button>
+      <button class="rtab" data-rtab="modify">Modify</button>
+      <button class="rtab contextual" id="rtab-contextual" data-rtab="contextual">Modify | Element</button>
+    </nav>
 
-wall("W_South", (0,0), (12,0), level="L1", h=3.6, t=0.3) | door("D1", at=2.5, w=1.0, h=2.1) | window("Win1", at=6.5, w=2.4, h=1.5, sill=0.9)
-wall("W_West", (0,0), (0,8), level="L1", h=3.6, t=0.3)
-wall("W_North", (0,8), (12,8), level="L1", h=3.6, t=0.3)
-arc_wall("W_EastArc", (12,0), (12,8), level="L1", h=3.6, t=0.25, bulge=0.35)
+    <!-- 3. RIBBON BODY (Dynamically populated per tab) -->
+    <section class="ribbon-body" id="ribbon-body"></section>
 
-sloped_glazing("SG_Atrium", (1,0.5), (11,0.5), level="L2", h=3.6, slope=18, u_spacing=1.6, v_spacing=1.2)
-floor("F_L1", [(0,0),(12,0),(12,8),(0,8)], level="L1", t=0.25)
-floor("F_L2", [(0,0),(12,0),(12,8),(0,8)], level="L2", t=0.25)
-stair("ST_Core", (2,2), (6.2,2), base="L1", top="L2", w=1.2, risers=18, topology="u_return", stories=2, railings=true)
+    <!-- 4. REVIT OPTIONS BAR -->
+    <section class="options-bar" id="options-bar"></section>
 
-column("C1", (0.5,0.5), base="L1", top="L3", w=0.4, d=0.4)
-column("C2", (11.5,0.5), base="L1", top="L3", w=0.4, d=0.4)
-beam("B1", (0.5,0.5,3.6), (11.5,0.5,3.6), level="L2", w=0.3, d=0.5)
-</textarea>
-      <pre id="readout">Loading @revcraft/wasm...</pre>
-    </aside>
-
-    <main>
-      <div class="view-bar">
-        <button class="tab active" data-view="3d">3D WebGL2</button>
-        <button class="tab" data-view="plan">2D Floor Plan (SVG)</button>
-        <button class="tab" data-view="section">Section A-A (HLR SVG)</button>
-        <label class="chk"><input type="checkbox" id="chk-hidden" /> Hidden Lines</label>
-        <span class="spacer"></span>
-        <button id="btn-clear-sel">Clear Selection</button>
-      </div>
-      <div class="view-stage">
-        <canvas id="viewport"></canvas>
-        <div id="svg-stage"></div>
-        <div class="hud" id="cam-hud">
-          <button data-cam="iso">Iso</button>
-          <button data-cam="top">Top</button>
-          <button data-cam="front">Front</button>
-          <button data-cam="right">Right</button>
+    <!-- 5. WORKSPACE MAIN (LEFT DOCK + CENTER MULTI-TAB VIEWPORT) -->
+    <div class="workspace-main">
+      <!-- LEFT DOCK: PROPERTIES PALETTE + PROJECT BROWSER -->
+      <aside class="left-dock" id="left-dock">
+        <!-- Properties Palette -->
+        <div class="dock-pane props-pane">
+          <div class="dock-title">
+            <span>Properties</span>
+            <span class="badge-sm" id="props-badge">3D View</span>
+          </div>
+          <div class="type-selector-wrap">
+            <div class="type-selector" id="type-selector" title="Active Family &amp; Type">
+              <div class="type-swatch" id="type-swatch"></div>
+              <div class="type-info">
+                <div class="type-family" id="type-family">3D View</div>
+                <div class="type-name" id="type-name">{3D} — Architectural</div>
+              </div>
+              <span style="font-size:10px;color:var(--fg-dim);">▼</span>
+            </div>
+            <div class="type-actions">
+              <div class="type-filter" id="type-filter">3D View: {3D}</div>
+              <button class="btn-edit-type" id="btn-edit-type">Edit Type</button>
+            </div>
+          </div>
+          <div class="props-scroll" id="props-body"></div>
+          <div class="props-footer" id="props-footer" style="display:none;">
+            <button class="opt-btn secondary" id="btn-prop-reset">Reset</button>
+            <button class="opt-btn" id="btn-prop-apply">Apply</button>
+          </div>
         </div>
-      </div>
-    </main>
 
-    <aside class="inspector">
-      <div class="pane-head">
-        <span>BIM Property Inspector</span>
-        <span id="sel-badge">None</span>
-      </div>
-      <div class="inspector-body" id="inspector-body">
-        <p class="prop-empty">Click any element in the 3D WebGL2 viewport to inspect its BIM parameters, watertightness, volume, and bounding dimensions.</p>
-      </div>
-    </aside>
+        <!-- Project Browser -->
+        <div class="dock-pane browser-pane">
+          <div class="dock-title">
+            <span>Project Browser — <span id="browser-proj-name">Brooklyn Studio Hub</span></span>
+          </div>
+          <div class="browser-scroll" id="project-browser"></div>
+        </div>
+      </aside>
 
-    <footer>
-      <span><span id="status-dot" class="dot"></span> <span id="status-text">Initializing</span></span>
-      <span id="metrics"></span>
-      <span class="spacer"></span>
-      <span>Click: Inspect · Drag: Orbit · Shift+Drag: Pan · Wheel: Zoom</span>
+      <div class="dock-resizer" id="dock-resizer" title="Drag to resize dock"></div>
+
+      <!-- CENTER VIEWPORT AREA -->
+      <main class="center-area">
+        <!-- Document View Tabs -->
+        <div class="doc-tabs" id="doc-tabs">
+          <div class="dtab active" data-doc="3d"><span>{3D}</span></div>
+          <div class="dtab" data-doc="plan"><span>Floor Plan: Level 1</span></div>
+          <div class="dtab" data-doc="section"><span>Section A-A</span></div>
+          <div class="doc-tabs-right">
+            <button class="vcb-btn" id="btn-tile-views" title="Tile 3D + 2D Views (WT)">◫ Tile Views</button>
+            <button class="vcb-btn" id="btn-toggle-script" title="Toggle RevCraft-Pipe DSL &amp; Console">&lt;/&gt; Script</button>
+          </div>
+        </div>
+
+        <!-- Viewport Stage -->
+        <div class="viewport-container" id="viewport-container">
+          <!-- 3D WebGL2 Pane -->
+          <div class="pane-3d" id="pane-3d">
+            <canvas id="viewport"></canvas>
+
+            <!-- Hover / Sketch HUD Pill -->
+            <div class="viewport-hud-pill" id="viewport-hud"></div>
+
+            <!-- Authentic 3D ViewCube -->
+            <div class="viewcube-wrap">
+              <button class="vc-home" id="vc-home" title="Default 3D Iso View (Home)">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 7.5L8 2.5l6 5"/><path d="M4 6.5V13h8V6.5"/></svg>
+              </button>
+              <div class="vc-scene">
+                <div class="vc-cube" id="vc-cube">
+                  <div class="vc-face vc-front" data-cam="front">FRONT</div>
+                  <div class="vc-face vc-back" data-cam="back">BACK</div>
+                  <div class="vc-face vc-right" data-cam="right">RIGHT</div>
+                  <div class="vc-face vc-left" data-cam="left">LEFT</div>
+                  <div class="vc-face vc-top" data-cam="top">TOP</div>
+                  <div class="vc-face vc-bottom" data-cam="bottom">BOTTOM</div>
+                </div>
+              </div>
+              <div class="vc-compass" id="vc-compass"><span>W</span><span>N</span><span>E</span></div>
+            </div>
+
+            <!-- Floating Navigation Bar -->
+            <div class="nav-bar">
+              <button class="nav-btn" id="nav-fit" title="Zoom to Fit (ZF)">
+                <svg viewBox="0 0 16 16"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/><rect x="5" y="5" width="6" height="6"/></svg>
+              </button>
+              <button class="nav-btn" id="nav-zoom-in" title="Zoom In">
+                <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14M7 5v4M5 7h4"/></svg>
+              </button>
+              <button class="nav-btn" id="nav-zoom-out" title="Zoom Out">
+                <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14M5 7h4"/></svg>
+              </button>
+              <button class="nav-btn" id="nav-iso" title="3D Isometric">
+                <svg viewBox="0 0 16 16"><path d="M8 2l5.5 3.2v5.6L8 14l-5.5-3.2V5.2z"/><path d="M8 8.2L13.5 5.2M8 8.2L2.5 5.2M8 8.2V14"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Secondary Pane (2D SVG / Schedules / Engineering Reports) -->
+          <div class="pane-secondary" id="pane-secondary">
+            <div class="svg-viewport" id="svg-stage" style="display:none;"></div>
+            <div class="report-viewport" id="report-stage" style="display:none;"></div>
+          </div>
+        </div>
+
+        <!-- View Control Bar (Revit Signature Bottom Viewport Strip) -->
+        <div class="view-control-bar">
+          <select class="vcb-select" id="vcb-scale" title="View Scale">
+            <option value="50">1 : 50</option>
+            <option value="100" selected>1 : 100</option>
+            <option value="200">1 : 200</option>
+          </select>
+          <span class="vcb-sep"></span>
+          <select class="vcb-select" id="vcb-detail" title="Detail Level">
+            <option value="coarse">Coarse</option>
+            <option value="medium">Medium</option>
+            <option value="fine" selected>Fine</option>
+          </select>
+          <span class="vcb-sep"></span>
+          <select class="vcb-select" id="vcb-style" title="Visual Style (WF / HL / SD)">
+            <option value="wireframe">Wireframe (WF)</option>
+            <option value="hidden">Hidden Line (HL)</option>
+            <option value="shaded" selected>Shaded (SD)</option>
+            <option value="consistent">Consistent Colors</option>
+            <option value="realistic">Realistic</option>
+          </select>
+          <span class="vcb-sep"></span>
+          <button class="vcb-btn active" id="vcb-edges" title="Show Architectural Edges">Edges</button>
+          <button class="vcb-btn active" id="vcb-grid" title="Toggle Ground Reference Grid &amp; Datums">Grid</button>
+          <button class="vcb-btn" id="vcb-hidden-lines" title="Show Hidden Lines in Section HLR">Hidden Lines</button>
+          <span class="vcb-sep"></span>
+          <button class="vcb-btn" id="vcb-isolate" title="Temporary Isolate Selected Element (HI)">👓 Isolate</button>
+          <button class="vcb-btn" id="vcb-hide" title="Temporary Hide Selected Element (HH)">Hide</button>
+          <button class="vcb-btn" id="vcb-reset-vis" title="Reset Temporary Hide/Isolate (HR)" style="display:none;">Reset Temp</button>
+          <span style="margin-left:auto;color:var(--fg-muted);font-size:10.5px;" id="vcb-hint">Orbit: Drag · Pan: Right/Shift+Drag · Zoom: Wheel · Select: Click</span>
+        </div>
+
+        <!-- Collapsible RevCraft-Pipe DSL & Engine Console -->
+        <div class="script-drawer" id="script-drawer">
+          <div class="script-drawer-head">
+            <span>RevCraft-Pipe Parametric Model (.rcp)</span>
+            <span style="color:var(--fg-muted);font-weight:400;">Meters · Z-Up · Ctrl+Enter to Evaluate</span>
+            <button class="opt-btn" id="btn-eval" style="margin-left:auto;">Evaluate (Ctrl+Enter)</button>
+            <button class="opt-btn secondary" id="btn-close-script">Close</button>
+          </div>
+          <div class="script-split">
+            <textarea id="script" spellcheck="false"></textarea>
+            <pre id="readout">Initializing @revcraft/wasm v0.8.0...</pre>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- 6. REVIT STATUS BAR -->
+    <footer class="statusbar">
+      <span><span class="status-dot" id="status-dot"></span><span class="status-prompt" id="status-text">Click to select, CTRL+Z to undo, WA for Wall, CL for Column, WT to tile views</span></span>
+      <div class="status-right">
+        <span id="status-coords" style="font-family:var(--font-mono);">X: 0.00  Y: 0.00  Z: 0.00 m</span>
+        <span id="metrics">Loading WASM...</span>
+        <span class="sel-filter-pill" id="sel-filter-pill" title="Selection Filter Count">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 3h12l-4.5 5.2V13l-3-1.5V8.2z"/></svg>
+          <span id="sel-count">0</span>
+        </span>
+      </div>
     </footer>
   </div>
+
+  <!-- BACKSTAGE FILE MENU -->
+  <div class="backstage" id="backstage">
+    <div class="bs-section">Projects &amp; Samples</div>
+    <button class="bs-item" data-sample="office"><span>Brooklyn Studio Hub (2-Story BIM + MEP)</span><span class="bs-ext">.rcp</span></button>
+    <button class="bs-item" data-sample="atrium"><span>Wave 5 Curved Atrium &amp; Sloped Glazing</span><span class="bs-ext">.rcp</span></button>
+    <button class="bs-item" data-sample="tower"><span>Structural 3-Story Core &amp; Portal Frame</span><span class="bs-ext">.rcp</span></button>
+    <div class="bs-divider"></div>
+    <div class="bs-section">Import / Link</div>
+    <button class="bs-item" id="bs-import-las"><span>Point Cloud Scan-to-BIM (ASPRS LAS)</span><span class="bs-ext">.las</span></button>
+    <button class="bs-item" id="bs-import-rcp"><span>Open Local RevCraft Script</span><span class="bs-ext">.rcp</span></button>
+    <div class="bs-divider"></div>
+    <div class="bs-section">Export (100% Client-Side WASM)</div>
+    <button class="bs-item" id="bs-exp-ifc"><span>IFC4X3 Building Model</span><span class="bs-ext">.ifc</span></button>
+    <button class="bs-item" id="bs-exp-glb"><span>glTF 2.0 Binary 3D Mesh</span><span class="bs-ext">.glb</span></button>
+    <button class="bs-item" id="bs-exp-pdf"><span>Vector Floor Plan Sheet (ARCH D)</span><span class="bs-ext">.pdf</span></button>
+    <button class="bs-item" id="bs-exp-sec-pdf"><span>Vector HLR Section A-A Sheet (ARCH D)</span><span class="bs-ext">.pdf</span></button>
+    <button class="bs-item" id="bs-exp-xlsx"><span>SAF v2.1.0 Structural Workbook</span><span class="bs-ext">.xlsx</span></button>
+    <button class="bs-item" id="bs-exp-rcp"><span>Save RevCraft-Pipe Script</span><span class="bs-ext">.rcp</span></button>
+    <div class="bs-divider"></div>
+    <div class="bs-section">Settings &amp; About</div>
+    <button class="bs-item" id="bs-about"><span>About RevCraft Workstation</span><span class="bs-ext">v0.8.0</span></button>
+  </div>
+
+  <!-- HIDDEN FILE INPUTS -->
+  <input type="file" id="file-las-input" accept=".las" style="display:none;" />
+  <input type="file" id="file-rcp-input" accept=".rcp,.txt" style="display:none;" />
+
+  <!-- MODAL (Edit Type / About) -->
+  <div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span id="modal-title">Type Properties</span>
+        <button class="qat-btn" id="modal-close" title="Close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot">
+        <button class="opt-btn" id="modal-ok">OK</button>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="./viewer.js"></script>
 </body>
 </html>

@@ -27,11 +27,323 @@ fn ifc_guid(seed: &str) -> String {
 }
 
 fn step_str(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if (c as u32) < 0x20 => {}
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+/// Emits an `IFCPRODUCTDEFINITIONSHAPE` containing a single `SweptSolid` `IFCEXTRUDEDAREASOLID`
+/// from a rectangular `.AREA.` profile centered at `(cx, cy)` and extruded along `+Z` by `depth`.
+#[allow(clippy::too_many_arguments)]
+fn emit_rect_solid(
+    out: &mut String,
+    next_id: &mut impl FnMut() -> u64,
+    ctx: u64,
+    z_dir: u64,
+    x_dir: u64,
+    cx: f64,
+    cy: f64,
+    z_offset: f64,
+    x_dim: f64,
+    y_dim: f64,
+    depth: f64,
+) -> u64 {
+    let xd = x_dim.abs().max(1e-3);
+    let yd = y_dim.abs().max(1e-3);
+    let d = depth.abs().max(1e-3);
+    let p2 = next_id();
+    let _ = writeln!(out, "#{p2}=IFCCARTESIANPOINT(({cx:.6},{cy:.6}));");
+    let ax2 = next_id();
+    let _ = writeln!(out, "#{ax2}=IFCAXIS2PLACEMENT2D(#{p2},$);");
+    let prof = next_id();
+    let _ = writeln!(
+        out,
+        "#{prof}=IFCRECTANGLEPROFILEDEF(.AREA.,$,#{ax2},{xd:.6},{yd:.6});"
+    );
+    let pos_ref = if z_offset.abs() > 1e-6 {
+        let p3 = next_id();
+        let _ = writeln!(out, "#{p3}=IFCCARTESIANPOINT((0.,0.,{z_offset:.6}));");
+        let ax3 = next_id();
+        let _ = writeln!(out, "#{ax3}=IFCAXIS2PLACEMENT3D(#{p3},#{z_dir},#{x_dir});");
+        format!("#{ax3}")
+    } else {
+        "$".to_string()
+    };
+    let solid = next_id();
+    let _ = writeln!(
+        out,
+        "#{solid}=IFCEXTRUDEDAREASOLID(#{prof},{pos_ref},#{z_dir},{d:.6});"
+    );
+    let rep = next_id();
+    let _ = writeln!(
+        out,
+        "#{rep}=IFCSHAPEREPRESENTATION(#{ctx},'Body','SweptSolid',(#{solid}));"
+    );
+    let pds = next_id();
+    let _ = writeln!(out, "#{pds}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep}));");
+    pds
+}
+
+/// Emits an `IFCPRODUCTDEFINITIONSHAPE` for a wall with both `'Axis'` (`Curve2D`) and `'Body'` (`SweptSolid`).
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_shape(
+    out: &mut String,
+    next_id: &mut impl FnMut() -> u64,
+    ctx: u64,
+    z_dir: u64,
+    length_m: f64,
+    thickness_m: f64,
+    height_m: f64,
+) -> u64 {
+    let l = length_m.abs().max(1e-3);
+    let t = thickness_m.abs().max(1e-3);
+    let h = height_m.abs().max(1e-3);
+    // Axis Curve2D along local +X from (0,0) to (L,0)
+    let a0 = next_id();
+    let _ = writeln!(out, "#{a0}=IFCCARTESIANPOINT((0.,0.));");
+    let a1 = next_id();
+    let _ = writeln!(out, "#{a1}=IFCCARTESIANPOINT(({l:.6},0.));");
+    let axis_poly = next_id();
+    let _ = writeln!(out, "#{axis_poly}=IFCPOLYLINE((#{a0},#{a1}));");
+    let axis_rep = next_id();
+    let _ = writeln!(
+        out,
+        "#{axis_rep}=IFCSHAPEREPRESENTATION(#{ctx},'Axis','Curve2D',(#{axis_poly}));"
+    );
+    // Body SweptSolid rectangle centered at (L/2, 0)
+    let p2 = next_id();
+    let _ = writeln!(out, "#{p2}=IFCCARTESIANPOINT(({:.6},0.));", l * 0.5);
+    let ax2 = next_id();
+    let _ = writeln!(out, "#{ax2}=IFCAXIS2PLACEMENT2D(#{p2},$);");
+    let prof = next_id();
+    let _ = writeln!(
+        out,
+        "#{prof}=IFCRECTANGLEPROFILEDEF(.AREA.,$,#{ax2},{l:.6},{t:.6});"
+    );
+    let solid = next_id();
+    let _ = writeln!(
+        out,
+        "#{solid}=IFCEXTRUDEDAREASOLID(#{prof},$,#{z_dir},{h:.6});"
+    );
+    let body_rep = next_id();
+    let _ = writeln!(
+        out,
+        "#{body_rep}=IFCSHAPEREPRESENTATION(#{ctx},'Body','SweptSolid',(#{solid}));"
+    );
+    let pds = next_id();
+    let _ = writeln!(
+        out,
+        "#{pds}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{axis_rep},#{body_rep}));"
+    );
+    pds
+}
+
+/// Emits an `IFCPRODUCTDEFINITIONSHAPE` for a circular `.AREA.` profile extruded along `+Z`.
+fn emit_circle_solid(
+    out: &mut String,
+    next_id: &mut impl FnMut() -> u64,
+    ctx: u64,
+    z_dir: u64,
+    radius: f64,
+    depth: f64,
+) -> u64 {
+    let r = radius.abs().max(1e-3);
+    let d = depth.abs().max(1e-3);
+    let prof = next_id();
+    let _ = writeln!(out, "#{prof}=IFCCIRCLEPROFILEDEF(.AREA.,$,$,{r:.6});");
+    let solid = next_id();
+    let _ = writeln!(
+        out,
+        "#{solid}=IFCEXTRUDEDAREASOLID(#{prof},$,#{z_dir},{d:.6});"
+    );
+    let rep = next_id();
+    let _ = writeln!(
+        out,
+        "#{rep}=IFCSHAPEREPRESENTATION(#{ctx},'Body','SweptSolid',(#{solid}));"
+    );
+    let pds = next_id();
+    let _ = writeln!(out, "#{pds}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep}));");
+    pds
+}
+
+/// Emits an `IFCPRODUCTDEFINITIONSHAPE` for a closed 2D polygon boundary extruded along `+Z`.
+#[allow(clippy::too_many_arguments)]
+fn emit_polygon_solid(
+    out: &mut String,
+    next_id: &mut impl FnMut() -> u64,
+    ctx: u64,
+    z_dir: u64,
+    x_dir: u64,
+    boundary: &[Vec2],
+    z_offset: f64,
+    depth: f64,
+) -> Option<u64> {
+    if boundary.len() < 3 || !z_offset.is_finite() || !depth.is_finite() {
+        return None;
+    }
+    if boundary.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+        return None;
+    }
+    // Reject degenerate zero-area / collinear polygons via shoelace formula
+    let mut signed_area2 = 0.0_f64;
+    for i in 0..boundary.len() {
+        let a = boundary[i];
+        let b = boundary[(i + 1) % boundary.len()];
+        signed_area2 += a.x * b.y - b.x * a.y;
+    }
+    if (signed_area2 * 0.5).abs() < 1e-6 {
+        return None;
+    }
+    let d = depth.abs().max(1e-3);
+    let mut pt_refs = Vec::with_capacity(boundary.len() + 1);
+    let mut first_id = 0_u64;
+    for (idx, p) in boundary.iter().enumerate() {
+        let pid = next_id();
+        let _ = writeln!(out, "#{pid}=IFCCARTESIANPOINT(({:.6},{:.6}));", p.x, p.y);
+        if idx == 0 {
+            first_id = pid;
+        }
+        pt_refs.push(format!("#{pid}"));
+    }
+    // Close the polyline explicitly per IFC4/4.3 IfcArbitraryClosedProfileDef using epsilon tolerance
+    let closed = match (boundary.first(), boundary.last()) {
+        (Some(a), Some(b)) => (a.x - b.x).hypot(a.y - b.y) < 1e-6,
+        _ => false,
+    };
+    if !closed {
+        pt_refs.push(format!("#{first_id}"));
+    }
+    let poly = next_id();
+    let _ = writeln!(out, "#{poly}=IFCPOLYLINE(({}));", pt_refs.join(","));
+    let prof = next_id();
+    let _ = writeln!(
+        out,
+        "#{prof}=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{poly});"
+    );
+    let pos_ref = if z_offset.abs() > 1e-6 {
+        let p3 = next_id();
+        let _ = writeln!(out, "#{p3}=IFCCARTESIANPOINT((0.,0.,{z_offset:.6}));");
+        let ax3 = next_id();
+        let _ = writeln!(out, "#{ax3}=IFCAXIS2PLACEMENT3D(#{p3},#{z_dir},#{x_dir});");
+        format!("#{ax3}")
+    } else {
+        "$".to_string()
+    };
+    let solid = next_id();
+    let _ = writeln!(
+        out,
+        "#{solid}=IFCEXTRUDEDAREASOLID(#{prof},{pos_ref},#{z_dir},{d:.6});"
+    );
+    let rep = next_id();
+    let _ = writeln!(
+        out,
+        "#{rep}=IFCSHAPEREPRESENTATION(#{ctx},'Body','SweptSolid',(#{solid}));"
+    );
+    let pds = next_id();
+    let _ = writeln!(out, "#{pds}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep}));");
+    Some(pds)
+}
+
+/// Emits an `IFCLOCALPLACEMENT` at `start` whose local `+Z` points along `end - start`,
+/// returning `(placement_id, length_m)` for extruding beams, ducts, and pipes along local `+Z`.
+fn emit_linear_axis_placement(
+    out: &mut String,
+    next_id: &mut impl FnMut() -> u64,
+    parent_pl: u64,
+    start: revcraft_geom::Vec3,
+    end: revcraft_geom::Vec3,
+) -> (u64, f64) {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let dz = end.z - start.z;
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    let (ax_x, ax_y, ax_z) = if len > 1e-6 {
+        (dx / len, dy / len, dz / len)
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+    // Choose a reference X direction perpendicular to local Z (horizontal lateral vector when possible)
+    let (rx, ry, rz) = if (ax_x * ax_x + ax_y * ax_y).sqrt() > 1e-4 {
+        let h = (ax_x * ax_x + ax_y * ax_y).sqrt();
+        (-ax_y / h, ax_x / h, 0.0)
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+    let pt = next_id();
+    let _ = writeln!(
+        out,
+        "#{pt}=IFCCARTESIANPOINT(({:.6},{:.6},{:.6}));",
+        start.x, start.y, start.z
+    );
+    let z_axis = next_id();
+    let _ = writeln!(out, "#{z_axis}=IFCDIRECTION(({ax_x:.6},{ax_y:.6},{ax_z:.6}));");
+    let x_axis = next_id();
+    let _ = writeln!(out, "#{x_axis}=IFCDIRECTION(({rx:.6},{ry:.6},{rz:.6}));");
+    let ax = next_id();
+    let _ = writeln!(
+        out,
+        "#{ax}=IFCAXIS2PLACEMENT3D(#{pt},#{z_axis},#{x_axis});"
+    );
+    let pl = next_id();
+    let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{ax});");
+    (pl, len.max(1e-3))
+}
+
+/// Formats a day offset from 2026-01-01 as an ISO-8601 `IfcDateTime` string (`YYYY-MM-DDT08:00:00`).
+fn format_ifc_day(day_offset: f64) -> String {
+    let whole_days = day_offset.round() as i64;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm); 2026-01-01 is day 20454.
+    let z = 20_454_i64 + whole_days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T08:00:00")
+}
+
+/// Formats a duration in days as an ISO-8601 `IfcDuration` string (`P5D`, `-P1D`, or `PT0S`).
+fn format_ifc_duration_days(days: f64) -> String {
+    let rounded = (days * 100.0).round() / 100.0;
+    if rounded.abs() < 1e-9 {
+        return "PT0S".to_string();
+    }
+    let sign = if rounded < 0.0 { "-" } else { "" };
+    let mag = rounded.abs();
+    if (mag - mag.round()).abs() < 1e-6 {
+        format!("{sign}P{}D", mag.round() as u64)
+    } else {
+        format!("{sign}P{mag:.2}D")
+    }
 }
 
 /// Exports a `BimModel` to ISO 10303-21 IFC4X3_ADD2 STEP text.
 pub fn export_ifc4(model: &BimModel) -> String {
+    export_ifc4_with_schedule(model, None)
+}
+
+/// Exports a `BimModel` with an optional 4D/5D `Schedule4dReport` (`IFCTASK`, `IFCTASKTIME`,
+/// `IFCRELSEQUENCE`, `IFCLAGTIME`, `IFCRELASSIGNSTOPROCESS`) to ISO 10303-21 IFC4X3_ADD2 STEP text.
+pub fn export_ifc4_with_schedule(
+    model: &BimModel,
+    schedule: Option<&revcraft_bim::schedule4d::Schedule4dReport>,
+) -> String {
     let mut out = String::with_capacity(4096);
     let mut id: u64 = 1;
     let mut next_id = || {
@@ -48,7 +360,7 @@ pub fn export_ifc4(model: &BimModel) -> String {
     );
     let _ = writeln!(
         out,
-        "FILE_NAME('{}.ifc','2026-12-21T00:00:00',('RevCraft'),('RevCraft Engine'),'RevCraft 0.7.0','RevCraft Pure-Rust BIM','');",
+        "FILE_NAME('{}.ifc','2026-12-21T00:00:00',('RevCraft'),('RevCraft Engine'),'RevCraft 0.8.0','RevCraft Pure-Rust BIM','');",
         step_str(&model.project_name)
     );
     let _ = writeln!(out, "FILE_SCHEMA(('IFC4X3_ADD2'));");
@@ -195,7 +507,7 @@ pub fn export_ifc4(model: &BimModel) -> String {
     }
 
     let mut storey_elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut wall_ifc_ids: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut wall_ifc_ids: BTreeMap<String, (u64, u64, f64, String)> = BTreeMap::new();
 
     // Walls
     for wall in model.walls.values() {
@@ -267,9 +579,18 @@ pub fn export_ifc4(model: &BimModel) -> String {
                 format!(";bezier=({:.4},{:.4},{:.4},{:.4})", c1.x, c1.y, c2.x, c2.y)
             }
         };
+        let wall_pds = emit_wall_shape(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            wall.length_m(),
+            wall.thickness_m,
+            wall.height_m,
+        );
         let _ = writeln!(
             out,
-            "#{wid}=IFCWALL('{}',#{owner},'{}','type={};len={:.4};h={:.4};t={:.4};end=({:.4},{:.4}){}',$,#{pl},$,'{}',.STANDARD.);",
+            "#{wid}=IFCWALL('{}',#{owner},'{}','type={};len={:.4};h={:.4};t={:.4};end=({:.4},{:.4}){}',$,#{pl},#{wall_pds},'{}',.STANDARD.);",
             ifc_guid(&format!("wall:{}", wall.name)),
             step_str(&wall.name),
             step_str(&wall.assembly_type),
@@ -281,16 +602,19 @@ pub fn export_ifc4(model: &BimModel) -> String {
             curve_desc,
             step_str(&wall.mark)
         );
-        wall_ifc_ids.insert(wall.name.clone(), (wid, pl));
+        wall_ifc_ids.insert(
+            wall.name.clone(),
+            (wid, pl, wall.thickness_m, wall.level.clone()),
+        );
         storey_elements
             .entry(wall.level.clone())
             .or_default()
             .push(format!("#{wid}"));
     }
 
-    // Doors (with IFCRELVOIDSELEMENT + IFCOPENINGELEMENT + IFCRELFILLSELEMENT)
+    // Doors (with IFCRELVOIDSELEMENT + IFCOPENINGELEMENT + IFCRELFILLSELEMENT + SweptSolid)
     for door in model.doors.values() {
-        if let Some(&(wid, wpl)) = wall_ifc_ids.get(&door.host_wall) {
+        if let Some((wid, wpl, wall_t, wall_lvl)) = wall_ifc_ids.get(&door.host_wall).cloned() {
             let opt = next_id();
             let _ = writeln!(
                 out,
@@ -301,10 +625,23 @@ pub fn export_ifc4(model: &BimModel) -> String {
             let _ = writeln!(out, "#{oax}=IFCAXIS2PLACEMENT3D(#{opt},#{z_dir},#{x_dir});");
             let opl = next_id();
             let _ = writeln!(out, "#{opl}=IFCLOCALPLACEMENT(#{wpl},#{oax});");
+            let open_pds = emit_rect_solid(
+                &mut out,
+                &mut next_id,
+                ctx,
+                z_dir,
+                x_dir,
+                door.width_m * 0.5,
+                0.0,
+                0.0,
+                door.width_m,
+                wall_t + 0.04,
+                door.height_m,
+            );
             let opening = next_id();
             let _ = writeln!(
                 out,
-                "#{opening}=IFCOPENINGELEMENT('{}',#{owner},'Opening_{}',$,$,#{opl},$,$,.OPENING.);",
+                "#{opening}=IFCOPENINGELEMENT('{}',#{owner},'Opening_{}',$,$,#{opl},#{open_pds},$,.OPENING.);",
                 ifc_guid(&format!("op:{}", door.name)),
                 step_str(&door.name)
             );
@@ -314,10 +651,25 @@ pub fn export_ifc4(model: &BimModel) -> String {
                 "#{rel_void}=IFCRELVOIDSELEMENT('{}',#{owner},$,$,#{wid},#{opening});",
                 ifc_guid(&format!("void:{}", door.name))
             );
+            let door_pds = emit_rect_solid(
+                &mut out,
+                &mut next_id,
+                ctx,
+                z_dir,
+                x_dir,
+                door.width_m * 0.5,
+                0.0,
+                0.0,
+                door.width_m,
+                0.06,
+                door.height_m,
+            );
+            let door_pl = next_id();
+            let _ = writeln!(out, "#{door_pl}=IFCLOCALPLACEMENT(#{opl},#{axis_world});");
             let did = next_id();
             let _ = writeln!(
                 out,
-                "#{did}=IFCDOOR('{}',#{owner},'{}','{}',$,#{opl},$,'{}',{:.4},{:.4},.DOOR.,$,$);",
+                "#{did}=IFCDOOR('{}',#{owner},'{}','{}',$,#{door_pl},#{door_pds},'{}',{:.4},{:.4},.DOOR.,$,$);",
                 ifc_guid(&format!("door:{}", door.name)),
                 step_str(&door.name),
                 step_str(&door.family_type),
@@ -331,12 +683,16 @@ pub fn export_ifc4(model: &BimModel) -> String {
                 "#{rel_fill}=IFCRELFILLSELEMENT('{}',#{owner},$,$,#{opening},#{did});",
                 ifc_guid(&format!("fill:{}", door.name))
             );
+            storey_elements
+                .entry(wall_lvl)
+                .or_default()
+                .push(format!("#{did}"));
         }
     }
 
-    // Windows
+    // Windows (with IFCRELVOIDSELEMENT + IFCOPENINGELEMENT + IFCRELFILLSELEMENT + SweptSolid)
     for win in model.windows.values() {
-        if let Some(&(wid, wpl)) = wall_ifc_ids.get(&win.host_wall) {
+        if let Some((wid, wpl, wall_t, wall_lvl)) = wall_ifc_ids.get(&win.host_wall).cloned() {
             let opt = next_id();
             let _ = writeln!(
                 out,
@@ -347,10 +703,23 @@ pub fn export_ifc4(model: &BimModel) -> String {
             let _ = writeln!(out, "#{oax}=IFCAXIS2PLACEMENT3D(#{opt},#{z_dir},#{x_dir});");
             let opl = next_id();
             let _ = writeln!(out, "#{opl}=IFCLOCALPLACEMENT(#{wpl},#{oax});");
+            let open_pds = emit_rect_solid(
+                &mut out,
+                &mut next_id,
+                ctx,
+                z_dir,
+                x_dir,
+                win.width_m * 0.5,
+                0.0,
+                0.0,
+                win.width_m,
+                wall_t + 0.04,
+                win.height_m,
+            );
             let opening = next_id();
             let _ = writeln!(
                 out,
-                "#{opening}=IFCOPENINGELEMENT('{}',#{owner},'Opening_{}',$,$,#{opl},$,$,.OPENING.);",
+                "#{opening}=IFCOPENINGELEMENT('{}',#{owner},'Opening_{}',$,$,#{opl},#{open_pds},$,.OPENING.);",
                 ifc_guid(&format!("op:{}", win.name)),
                 step_str(&win.name)
             );
@@ -360,10 +729,25 @@ pub fn export_ifc4(model: &BimModel) -> String {
                 "#{rel_void}=IFCRELVOIDSELEMENT('{}',#{owner},$,$,#{wid},#{opening});",
                 ifc_guid(&format!("void:{}", win.name))
             );
+            let win_pds = emit_rect_solid(
+                &mut out,
+                &mut next_id,
+                ctx,
+                z_dir,
+                x_dir,
+                win.width_m * 0.5,
+                0.0,
+                0.0,
+                win.width_m,
+                0.08,
+                win.height_m,
+            );
+            let win_pl = next_id();
+            let _ = writeln!(out, "#{win_pl}=IFCLOCALPLACEMENT(#{opl},#{axis_world});");
             let win_id = next_id();
             let _ = writeln!(
                 out,
-                "#{win_id}=IFCWINDOW('{}',#{owner},'{}','{}',$,#{opl},$,'{}',{:.4},{:.4},.WINDOW.,$,$);",
+                "#{win_id}=IFCWINDOW('{}',#{owner},'{}','{}',$,#{win_pl},#{win_pds},'{}',{:.4},{:.4},.WINDOW.,$,$);",
                 ifc_guid(&format!("win:{}", win.name)),
                 step_str(&win.name),
                 step_str(&win.family_type),
@@ -377,6 +761,10 @@ pub fn export_ifc4(model: &BimModel) -> String {
                 "#{rel_fill}=IFCRELFILLSELEMENT('{}',#{owner},$,$,#{opening},#{win_id});",
                 ifc_guid(&format!("fill:{}", win.name))
             );
+            storey_elements
+                .entry(wall_lvl)
+                .or_default()
+                .push(format!("#{win_id}"));
         }
     }
 
@@ -553,12 +941,26 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .push(format!("#{stair_id}"));
     }
 
-    // Floors, Columns, Beams, Ducts, Pipes, Rooms
+    // Floors, Roofs, Columns, Beams, Foundations, Ducts, Pipes, Rooms (all with ObjectPlacement + SweptSolid)
     for fl in model.floors.values() {
+        let parent_pl = storey_ids.get(&fl.level).map_or(bldg_pl, |&(_, pl)| pl);
+        let pl = next_id();
+        let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{axis_world});");
+        let pds_ref = emit_polygon_solid(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            x_dir,
+            &fl.boundary,
+            -fl.thickness_m,
+            fl.thickness_m,
+        )
+        .map_or_else(|| "$".to_string(), |p| format!("#{p}"));
         let sid = next_id();
         let _ = writeln!(
             out,
-            "#{sid}=IFCSLAB('{}',#{owner},'{}','area={:.4};t={:.4}',$,$,$,$,.FLOOR.);",
+            "#{sid}=IFCSLAB('{}',#{owner},'{}','area={:.4};t={:.4}',$,#{pl},{pds_ref},$,.FLOOR.);",
             ifc_guid(&format!("floor:{}", fl.name)),
             step_str(&fl.name),
             fl.area_m2(),
@@ -569,11 +971,75 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .or_default()
             .push(format!("#{sid}"));
     }
+    for roof in model.roofs.values() {
+        let parent_pl = storey_ids.get(&roof.level).map_or(bldg_pl, |&(_, pl)| pl);
+        let pl = next_id();
+        let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{axis_world});");
+        let pds_ref = emit_polygon_solid(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            x_dir,
+            &roof.boundary,
+            0.0,
+            roof.thickness_m,
+        )
+        .map_or_else(|| "$".to_string(), |p| format!("#{p}"));
+        let rid = next_id();
+        let ptype = if roof.slope_deg.abs() > 0.5 {
+            "SHED_ROOF"
+        } else {
+            "FLAT_ROOF"
+        };
+        let _ = writeln!(
+            out,
+            "#{rid}=IFCROOF('{}',#{owner},'{}','slope={:.1}deg;t={:.4}',$,#{pl},{pds_ref},$,.{ptype}.);",
+            ifc_guid(&format!("roof:{}", roof.name)),
+            step_str(&roof.name),
+            roof.slope_deg,
+            roof.thickness_m
+        );
+        storey_elements
+            .entry(roof.level.clone())
+            .or_default()
+            .push(format!("#{rid}"));
+    }
     for col in model.columns.values() {
+        let parent_pl = storey_ids
+            .get(&col.base_level)
+            .map_or(bldg_pl, |&(_, pl)| pl);
+        let pt = next_id();
+        let _ = writeln!(
+            out,
+            "#{pt}=IFCCARTESIANPOINT(({:.6},{:.6},0.));",
+            col.position.x, col.position.y
+        );
+        let ax = next_id();
+        let _ = writeln!(out, "#{ax}=IFCAXIS2PLACEMENT3D(#{pt},#{z_dir},#{x_dir});");
+        let pl = next_id();
+        let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{ax});");
+        let pds = if col.circular {
+            emit_circle_solid(&mut out, &mut next_id, ctx, z_dir, col.width_m * 0.5, col.height_m)
+        } else {
+            emit_rect_solid(
+                &mut out,
+                &mut next_id,
+                ctx,
+                z_dir,
+                x_dir,
+                0.0,
+                0.0,
+                0.0,
+                col.width_m,
+                col.depth_m,
+                col.height_m,
+            )
+        };
         let cid = next_id();
         let _ = writeln!(
             out,
-            "#{cid}=IFCCOLUMN('{}',#{owner},'{}','{}',$,$,$,'{}',.COLUMN.);",
+            "#{cid}=IFCCOLUMN('{}',#{owner},'{}','{}',$,#{pl},#{pds},'{}',.COLUMN.);",
             ifc_guid(&format!("col:{}", col.name)),
             step_str(&col.name),
             step_str(&col.material),
@@ -585,10 +1051,40 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .push(format!("#{cid}"));
     }
     for bm in model.beams.values() {
+        let (parent_pl, lvl_z) = storey_ids.get(&bm.level).map_or((bldg_pl, 0.0), |&(_, pl)| {
+            (
+                pl,
+                model.levels.get(&bm.level).map_or(0.0, |l| l.elevation_m),
+            )
+        });
+        let s_rel = revcraft_geom::Vec3::new(
+            finite_or(bm.start.x, 0.0),
+            finite_or(bm.start.y, 0.0),
+            finite_or(bm.start.z - lvl_z, 0.0),
+        );
+        let e_rel = revcraft_geom::Vec3::new(
+            finite_or(bm.end.x, 0.0),
+            finite_or(bm.end.y, 0.0),
+            finite_or(bm.end.z - lvl_z, 0.0),
+        );
+        let (pl, len) = emit_linear_axis_placement(&mut out, &mut next_id, parent_pl, s_rel, e_rel);
+        let pds = emit_rect_solid(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            x_dir,
+            0.0,
+            0.0,
+            0.0,
+            bm.width_m,
+            bm.depth_m,
+            len,
+        );
         let bid = next_id();
         let _ = writeln!(
             out,
-            "#{bid}=IFCBEAM('{}',#{owner},'{}','{}',$,$,$,'{}',.BEAM.);",
+            "#{bid}=IFCBEAM('{}',#{owner},'{}','{}',$,#{pl},#{pds},'{}',.BEAM.);",
             ifc_guid(&format!("beam:{}", bm.name)),
             step_str(&bm.name),
             step_str(&bm.profile),
@@ -599,11 +1095,83 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .or_default()
             .push(format!("#{bid}"));
     }
+    for ftg in model.foundations.values() {
+        let parent_pl = storey_ids.get(&ftg.level).map_or(bldg_pl, |&(_, pl)| pl);
+        let pt = next_id();
+        let _ = writeln!(
+            out,
+            "#{pt}=IFCCARTESIANPOINT(({:.6},{:.6},{:.6}));",
+            ftg.position.x, ftg.position.y, -ftg.depth_m
+        );
+        let ax = next_id();
+        let _ = writeln!(out, "#{ax}=IFCAXIS2PLACEMENT3D(#{pt},#{z_dir},#{x_dir});");
+        let pl = next_id();
+        let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{ax});");
+        let pds = emit_rect_solid(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            x_dir,
+            0.0,
+            0.0,
+            0.0,
+            ftg.width_m,
+            ftg.length_m,
+            ftg.depth_m,
+        );
+        let fid = next_id();
+        let _ = writeln!(
+            out,
+            "#{fid}=IFCFOOTING('{}',#{owner},'{}','{}',$,#{pl},#{pds},$,.PAD_FOOTING.);",
+            ifc_guid(&format!("ftg:{}", ftg.name)),
+            step_str(&ftg.name),
+            step_str(&ftg.material)
+        );
+        storey_elements
+            .entry(ftg.level.clone())
+            .or_default()
+            .push(format!("#{fid}"));
+    }
     for duct in model.ducts.values() {
+        let (parent_pl, lvl_z) =
+            storey_ids
+                .get(&duct.level)
+                .map_or((bldg_pl, 0.0), |&(_, pl)| {
+                    (
+                        pl,
+                        model.levels.get(&duct.level).map_or(0.0, |l| l.elevation_m),
+                    )
+                });
+        let s_rel = revcraft_geom::Vec3::new(
+            finite_or(duct.start.x, 0.0),
+            finite_or(duct.start.y, 0.0),
+            finite_or(duct.start.z - lvl_z, 0.0),
+        );
+        let e_rel = revcraft_geom::Vec3::new(
+            finite_or(duct.end.x, 0.0),
+            finite_or(duct.end.y, 0.0),
+            finite_or(duct.end.z - lvl_z, 0.0),
+        );
+        let (pl, len) =
+            emit_linear_axis_placement(&mut out, &mut next_id, parent_pl, s_rel, e_rel);
+        let pds = emit_rect_solid(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            x_dir,
+            0.0,
+            0.0,
+            0.0,
+            duct.width_m,
+            duct.height_m,
+            len,
+        );
         let did = next_id();
         let _ = writeln!(
             out,
-            "#{did}=IFCDUCTSEGMENT('{}',#{owner},'{}','{:?}',$,$,$,$,.RIGIDSEGMENT.);",
+            "#{did}=IFCDUCTSEGMENT('{}',#{owner},'{}','{:?}',$,#{pl},#{pds},$,.RIGIDSEGMENT.);",
             ifc_guid(&format!("duct:{}", duct.name)),
             step_str(&duct.name),
             duct.system
@@ -614,10 +1182,32 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .push(format!("#{did}"));
     }
     for pipe in model.pipes.values() {
+        let (parent_pl, lvl_z) =
+            storey_ids
+                .get(&pipe.level)
+                .map_or((bldg_pl, 0.0), |&(_, pl)| {
+                    (
+                        pl,
+                        model.levels.get(&pipe.level).map_or(0.0, |l| l.elevation_m),
+                    )
+                });
+        let s_rel = revcraft_geom::Vec3::new(
+            finite_or(pipe.start.x, 0.0),
+            finite_or(pipe.start.y, 0.0),
+            finite_or(pipe.start.z - lvl_z, 0.0),
+        );
+        let e_rel = revcraft_geom::Vec3::new(
+            finite_or(pipe.end.x, 0.0),
+            finite_or(pipe.end.y, 0.0),
+            finite_or(pipe.end.z - lvl_z, 0.0),
+        );
+        let (pl, len) =
+            emit_linear_axis_placement(&mut out, &mut next_id, parent_pl, s_rel, e_rel);
+        let pds = emit_circle_solid(&mut out, &mut next_id, ctx, z_dir, pipe.diameter_m * 0.5, len);
         let pid = next_id();
         let _ = writeln!(
             out,
-            "#{pid}=IFCPIPESEGMENT('{}',#{owner},'{}','{:?}',$,$,$,$,.RIGIDSEGMENT.);",
+            "#{pid}=IFCPIPESEGMENT('{}',#{owner},'{}','{:?}',$,#{pl},#{pds},$,.RIGIDSEGMENT.);",
             ifc_guid(&format!("pipe:{}", pipe.name)),
             step_str(&pipe.name),
             pipe.system
@@ -628,10 +1218,24 @@ pub fn export_ifc4(model: &BimModel) -> String {
             .push(format!("#{pid}"));
     }
     for room in model.rooms.values() {
+        let parent_pl = storey_ids.get(&room.level).map_or(bldg_pl, |&(_, pl)| pl);
+        let pl = next_id();
+        let _ = writeln!(out, "#{pl}=IFCLOCALPLACEMENT(#{parent_pl},#{axis_world});");
+        let pds_ref = emit_polygon_solid(
+            &mut out,
+            &mut next_id,
+            ctx,
+            z_dir,
+            x_dir,
+            &room.boundary,
+            0.0,
+            room.height_m,
+        )
+        .map_or_else(|| "$".to_string(), |p| format!("#{p}"));
         let rid = next_id();
         let _ = writeln!(
             out,
-            "#{rid}=IFCSPACE('{}',#{owner},'{}','area={:.4}',$,$,$,'{}',.ELEMENT.,.INTERNAL.,$);",
+            "#{rid}=IFCSPACE('{}',#{owner},'{}','area={:.4}',$,#{pl},{pds_ref},'{}',.ELEMENT.,.INTERNAL.,$);",
             ifc_guid(&format!("room:{}", room.name)),
             step_str(&room.number),
             room.area_m2(),
@@ -1033,6 +1637,92 @@ pub fn export_ifc4(model: &BimModel) -> String {
                 ifc_guid(&format!("contain:{lvl_name}")),
                 elems.join(",")
             );
+        }
+    }
+
+    // ISO 16739-1:2024 IFC4X3 4D/5D Construction Schedule (IFCTASK, IFCTASKTIME, IFCRELSEQUENCE, IFCLAGTIME)
+    if let Some(sched) = schedule {
+        let mut task_step_ids: BTreeMap<String, u64> = BTreeMap::new();
+        let mut all_task_refs: Vec<String> = Vec::new();
+        for act in &sched.activities {
+            let tt_id = next_id();
+            let is_crit = if act.is_critical { ".T." } else { ".F." };
+            let _ = writeln!(
+                out,
+                "#{tt_id}=IFCTASKTIME('{}_TIME',$,$,.WORKTIME.,'{}','{}','{}','{}','{}','{}','{}','{}','{}',{is_crit},$,$,$,$,$,$);",
+                step_str(&act.id),
+                format_ifc_duration_days(act.duration_days),
+                format_ifc_day(act.early_start),
+                format_ifc_day(act.early_finish),
+                format_ifc_day(act.early_start),
+                format_ifc_day(act.early_finish),
+                format_ifc_day(act.late_start),
+                format_ifc_day(act.late_finish),
+                format_ifc_duration_days(act.free_float),
+                format_ifc_duration_days(act.total_float),
+            );
+            let task_id = next_id();
+            let is_mile = if act.is_milestone { ".T." } else { ".F." };
+            let _ = writeln!(
+                out,
+                "#{task_id}=IFCTASK('{}',#{owner},'{}','{}',$,'{}',$,'NOTSTARTED',$,{is_mile},$,#{tt_id},.CONSTRUCTION.);",
+                ifc_guid(&format!("task:{}", act.id)),
+                step_str(&act.name),
+                step_str(&act.csi_code),
+                step_str(&act.id),
+            );
+            task_step_ids.insert(act.id.clone(), task_id);
+            all_task_refs.push(format!("#{task_id}"));
+        }
+        if !all_task_refs.is_empty() {
+            let decl_id = next_id();
+            let _ = writeln!(
+                out,
+                "#{decl_id}=IFCRELDECLARES('{}',#{owner},'4D_Schedule',$,#{proj},({}));",
+                ifc_guid("rel_declares:schedule4d"),
+                all_task_refs.join(",")
+            );
+        }
+        for (idx, dep) in sched.dependencies.iter().enumerate() {
+            let (Some(&pred_id), Some(&succ_id)) = (
+                task_step_ids.get(&dep.predecessor),
+                task_step_ids.get(&dep.successor),
+            ) else {
+                continue;
+            };
+            let lag_ref = if dep.lag_days.abs() > 1e-9 {
+                let lag_id = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{lag_id}=IFCLAGTIME($,$,$,IFCDURATION('{}'),.WORKTIME.);",
+                    format_ifc_duration_days(dep.lag_days)
+                );
+                format!("#{lag_id}")
+            } else {
+                "$".to_string()
+            };
+            let seq_id = next_id();
+            let _ = writeln!(
+                out,
+                "#{seq_id}=IFCRELSEQUENCE('{}',#{owner},$,$,#{pred_id},#{succ_id},{lag_ref},{},$);",
+                ifc_guid(&format!("seq:{idx}:{}:{}", dep.predecessor, dep.successor)),
+                dep.dep_type.step_enum(),
+            );
+        }
+        // Emit IFCRELASSIGNSTOPROCESS linking schedule tasks to building spatial container when assigned
+        for act in &sched.activities {
+            if !act.assigned_element_ids.is_empty()
+                && let Some(&task_id) = task_step_ids.get(&act.id)
+            {
+                let rel_proc = next_id();
+                let _ = writeln!(
+                    out,
+                    "#{rel_proc}=IFCRELASSIGNSTOPROCESS('{}',#{owner},'{}','{}',(#{bldg}),$,#{task_id},$);",
+                    ifc_guid(&format!("assign_proc:{}", act.id)),
+                    step_str(&act.id),
+                    step_str(&act.assigned_element_ids.join(",")),
+                );
+            }
         }
     }
 
@@ -1868,29 +2558,31 @@ fn extract_local_offset(
     ent: &crate::step::StepEntity,
 ) -> (f64, f64) {
     use crate::step::StepValue;
+    let read_pl = |pl_id: u64| -> Option<(f64, f64, Option<u64>)> {
+        let pl_ent = graph.entities.get(&pl_id)?;
+        let parent = pl_ent.args.first().and_then(StepValue::as_ref);
+        let ax_id = pl_ent.args.get(1).and_then(StepValue::as_ref)?;
+        let ax_ent = graph.entities.get(&ax_id)?;
+        let pt_id = ax_ent.args.first().and_then(StepValue::as_ref)?;
+        let pt_ent = graph.entities.get(&pt_id)?;
+        let coords = pt_ent.args.first().and_then(StepValue::as_list)?;
+        let off = coords.first().and_then(StepValue::as_f64).unwrap_or(0.0);
+        let sill = coords.get(2).and_then(StepValue::as_f64).unwrap_or(0.0);
+        Some((off, sill, parent))
+    };
     let Some(pl_id) = ent.args.get(5).and_then(StepValue::as_ref) else {
         return (0.0, 0.0);
     };
-    let Some(pl_ent) = graph.entities.get(&pl_id) else {
+    let Some((off, sill, parent)) = read_pl(pl_id) else {
         return (0.0, 0.0);
     };
-    let Some(ax_id) = pl_ent.args.get(1).and_then(StepValue::as_ref) else {
-        return (0.0, 0.0);
-    };
-    let Some(ax_ent) = graph.entities.get(&ax_id) else {
-        return (0.0, 0.0);
-    };
-    let Some(pt_id) = ax_ent.args.first().and_then(StepValue::as_ref) else {
-        return (0.0, 0.0);
-    };
-    let Some(pt_ent) = graph.entities.get(&pt_id) else {
-        return (0.0, 0.0);
-    };
-    let Some(coords) = pt_ent.args.first().and_then(StepValue::as_list) else {
-        return (0.0, 0.0);
-    };
-    let off = coords.first().and_then(StepValue::as_f64).unwrap_or(0.0);
-    let sill = coords.get(2).and_then(StepValue::as_f64).unwrap_or(0.0);
+    if off.abs() < 1e-9
+        && sill.abs() < 1e-9
+        && let Some(parent_id) = parent
+        && let Some((p_off, p_sill, _)) = read_pl(parent_id)
+    {
+        return (p_off, p_sill);
+    }
     (off, sill)
 }
 
@@ -2167,5 +2859,329 @@ mod tests {
         );
         // Only 1 IFCCOMPOSITECURVE emitted (for Mixed_Curves, not Vertical_Only)
         assert_eq!(step.matches("IFCCOMPOSITECURVE(").count(), 1);
+    }
+
+    #[test]
+    fn ifc4x3_schedule4d_emits_valid_task_sequence_and_lag_entities() {
+        use revcraft_bim::schedule4d::synthesize_schedule_from_model;
+        use revcraft_geom::WallCurve;
+
+        let mut model = BimModel::new("Schedule4DTest");
+        let lvl_id = model.alloc_id();
+        model.levels.insert(
+            "L1".into(),
+            Level {
+                id: lvl_id,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        let wall_id = model.alloc_id();
+        model.walls.insert(
+            "W1".into(),
+            Wall {
+                id: wall_id,
+                name: "W1".into(),
+                mark: "W1".into(),
+                level: "L1".into(),
+                top_level: None,
+                start: Vec2::new(0.0, 0.0),
+                end: Vec2::new(6.0, 0.0),
+                curve: WallCurve::Line,
+                height_m: 3.0,
+                thickness_m: 0.25,
+                assembly_type: "Basic Wall".into(),
+                is_curtain: false,
+                structural: false,
+                phase: "New Construction".into(),
+                workset: "Architecture".into(),
+                params: BTreeMap::new(),
+            },
+        );
+        let sched = synthesize_schedule_from_model(&model, 1.0)
+            .unwrap_or_else(|e| unreachable!("schedule synthesis must succeed: {e}"));
+        let step = export_ifc4_with_schedule(&model, Some(&sched));
+        assert!(step.contains("IFCTASK("));
+        assert!(step.contains("IFCTASKTIME("));
+        assert!(step.contains("IFCRELSEQUENCE("));
+        assert!(step.contains("IFCRELDECLARES("));
+        assert!(step.contains("IFCRELASSIGNSTOPROCESS("));
+        assert!(step.contains(".CONSTRUCTION.);"));
+        assert!(step.contains(".FINISH_START."));
+    }
+
+    #[test]
+    fn ifc4x3_swept_solid_roundtrip_emits_body_representations_for_all_elements() {
+        use revcraft_bim::{
+            Door, Duct, Floor, Foundation, MepSystem, Pipe, Roof, Room, StructuralBeam,
+            StructuralColumn, Window,
+        };
+        use revcraft_geom::{Vec3, WallCurve};
+
+        let mut model = BimModel::new("SweptSolid\nRoundTrip");
+        let l1 = model.alloc_id();
+        model.levels.insert(
+            "L1".into(),
+            Level {
+                id: l1,
+                name: "L1".into(),
+                elevation_m: 0.0,
+            },
+        );
+        let wid = model.alloc_id();
+        model.walls.insert(
+            "W1".into(),
+            Wall {
+                id: wid,
+                name: "W1".into(),
+                mark: "W1".into(),
+                level: "L1".into(),
+                top_level: None,
+                start: Vec2::new(0.0, 0.0),
+                end: Vec2::new(6.0, 0.0),
+                curve: WallCurve::Line,
+                height_m: 3.2,
+                thickness_m: 0.30,
+                assembly_type: "Ext_Brick_300".into(),
+                is_curtain: false,
+                structural: true,
+                phase: "New Construction".into(),
+                workset: "Architecture".into(),
+                params: BTreeMap::new(),
+            },
+        );
+        let did = model.alloc_id();
+        model.doors.insert(
+            "D1".into(),
+            Door {
+                id: did,
+                name: "D1".into(),
+                mark: "D1".into(),
+                host_wall: "W1".into(),
+                offset_along_wall_m: 1.0,
+                width_m: 1.0,
+                height_m: 2.1,
+                sill_m: 0.0,
+                swing_left: true,
+                fire_rating: "1HR".into(),
+                family_type: "Single".into(),
+                phase: "New Construction".into(),
+                params: BTreeMap::new(),
+            },
+        );
+        let win_id = model.alloc_id();
+        model.windows.insert(
+            "Win1".into(),
+            Window {
+                id: win_id,
+                name: "Win1".into(),
+                mark: "Win1".into(),
+                host_wall: "W1".into(),
+                offset_along_wall_m: 3.5,
+                width_m: 1.5,
+                height_m: 1.2,
+                sill_m: 0.9,
+                u_value: 1.4,
+                family_type: "Fixed".into(),
+                phase: "New Construction".into(),
+                params: BTreeMap::new(),
+            },
+        );
+        let fl_id = model.alloc_id();
+        model.floors.insert(
+            "F1".into(),
+            Floor {
+                id: fl_id,
+                name: "F1".into(),
+                level: "L1".into(),
+                boundary: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(6.0, 0.0),
+                    Vec2::new(6.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+                thickness_m: 0.25,
+                assembly_type: "Slab".into(),
+                structural: true,
+                phase: "New Construction".into(),
+            },
+        );
+        let rf_id = model.alloc_id();
+        model.roofs.insert(
+            "R1".into(),
+            Roof {
+                id: rf_id,
+                name: "R1".into(),
+                level: "L1".into(),
+                boundary: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(6.0, 0.0),
+                    Vec2::new(6.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+                thickness_m: 0.30,
+                slope_deg: 0.0,
+                overhang_m: 0.0,
+                assembly_type: "Roof".into(),
+                phase: "New Construction".into(),
+            },
+        );
+        let col_id = model.alloc_id();
+        model.columns.insert(
+            "C1".into(),
+            StructuralColumn {
+                id: col_id,
+                name: "C1".into(),
+                mark: "C1".into(),
+                base_level: "L1".into(),
+                top_level: None,
+                position: Vec2::new(0.0, 0.0),
+                width_m: 0.4,
+                depth_m: 0.4,
+                height_m: 3.2,
+                circular: false,
+                material: "Concrete".into(),
+                phase: "New Construction".into(),
+            },
+        );
+        let bm_id = model.alloc_id();
+        model.beams.insert(
+            "B1".into(),
+            StructuralBeam {
+                id: bm_id,
+                name: "B1".into(),
+                mark: "B1".into(),
+                level: "L1".into(),
+                start: Vec3::new(0.0, 0.0, 3.2),
+                end: Vec3::new(6.0, 0.0, 3.2),
+                width_m: 0.25,
+                depth_m: 0.40,
+                profile: "W18x40".into(),
+                material: "Steel".into(),
+                phase: "New Construction".into(),
+            },
+        );
+        let ftg_id = model.alloc_id();
+        model.foundations.insert(
+            "Ftg1".into(),
+            Foundation {
+                id: ftg_id,
+                name: "Ftg1".into(),
+                level: "L1".into(),
+                position: Vec2::new(0.0, 0.0),
+                width_m: 1.5,
+                length_m: 1.5,
+                depth_m: 0.5,
+                material: "Concrete".into(),
+                phase: "New Construction".into(),
+            },
+        );
+        let duct_id = model.alloc_id();
+        model.ducts.insert(
+            "Duct1".into(),
+            Duct {
+                id: duct_id,
+                name: "Duct1".into(),
+                level: "L1".into(),
+                system: MepSystem::SupplyAir,
+                start: Vec3::new(0.5, 2.0, 2.5),
+                end: Vec3::new(5.5, 2.0, 2.5),
+                width_m: 0.4,
+                height_m: 0.3,
+                airflow_lps: 250.0,
+                phase: "New Construction".into(),
+            },
+        );
+        let pipe_id = model.alloc_id();
+        model.pipes.insert(
+            "Pipe1".into(),
+            Pipe {
+                id: pipe_id,
+                name: "Pipe1".into(),
+                level: "L1".into(),
+                system: MepSystem::DomesticColdWater,
+                start: Vec3::new(0.5, 3.0, 2.4),
+                end: Vec3::new(5.5, 3.0, 2.4),
+                diameter_m: 0.1,
+                flow_lps: 4.0,
+                phase: "New Construction".into(),
+            },
+        );
+        let rm_id = model.alloc_id();
+        model.rooms.insert(
+            "Rm1".into(),
+            Room {
+                id: rm_id,
+                name: "Lobby".into(),
+                number: "101".into(),
+                level: "L1".into(),
+                department: "Public".into(),
+                boundary: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(6.0, 0.0),
+                    Vec2::new(6.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+                height_m: 3.0,
+                phase: "New Construction".into(),
+            },
+        );
+
+        let step = export_ifc4(&model);
+        // Project name newline must be sanitized in STEP header/data
+        assert!(step.contains("'SweptSolid RoundTrip'"));
+        // Every element category has an IFCEXTRUDEDAREASOLID + SweptSolid + IFCPRODUCTDEFINITIONSHAPE
+        assert!(step.matches("IFCEXTRUDEDAREASOLID(").count() >= 13);
+        assert!(step.matches("IFCSHAPEREPRESENTATION(").count() >= 14);
+        assert!(step.contains("IFCRECTANGLEPROFILEDEF(.AREA.,"));
+        assert!(step.contains("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,"));
+        assert!(step.contains("IFCCIRCLEPROFILEDEF(.AREA.,"));
+        assert!(step.contains("IFCROOF("));
+        assert!(step.contains("IFCFOOTING("));
+        // No physical element line should have `$,$` for (ObjectPlacement, Representation)
+        for prefix in [
+            "=IFCWALL(",
+            "=IFCDOOR(",
+            "=IFCWINDOW(",
+            "=IFCOPENINGELEMENT(",
+            "=IFCSLAB(",
+            "=IFCROOF(",
+            "=IFCCOLUMN(",
+            "=IFCBEAM(",
+            "=IFCFOOTING(",
+            "=IFCDUCTSEGMENT(",
+            "=IFCPIPESEGMENT(",
+            "=IFCSPACE(",
+        ] {
+            let line = step
+                .lines()
+                .find(|l| l.contains(prefix))
+                .unwrap_or_else(|| unreachable!("missing {prefix}"));
+            let args_part = line
+                .split_once('(')
+                .and_then(|(_, rest)| rest.rsplit_once(')'))
+                .map(|(a, _)| a)
+                .unwrap_or("");
+            // Quote-aware top-level comma split so commas inside STEP strings don't shift slot indices
+            let mut slots = Vec::new();
+            let mut in_str = false;
+            let mut start = 0usize;
+            let bytes = args_part.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\'' {
+                    in_str = !in_str;
+                } else if b == b',' && !in_str {
+                    slots.push(&args_part[start..i]);
+                    start = i + 1;
+                }
+            }
+            slots.push(&args_part[start..]);
+            assert!(
+                slots.len() >= 7
+                    && slots[5].starts_with('#')
+                    && slots[6].starts_with('#'),
+                "element must have #ref in slot 5 (ObjectPlacement) and slot 6 (Representation): {line}"
+            );
+        }
     }
 }

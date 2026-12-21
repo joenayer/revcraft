@@ -4,8 +4,10 @@
 
 pub mod analysis;
 pub mod bbs;
+pub mod bem;
 pub mod formula;
 pub mod mep_network;
+pub mod schedule4d;
 pub mod structural_code;
 
 use revcraft_geom::{

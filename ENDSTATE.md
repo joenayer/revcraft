@@ -49,8 +49,14 @@ RevCraft is a pure-Rust, zero-bloat, AI-agent-native BIM engine targeting **110%
   - ISO 16739-1:2024 `IFC4X3_ADD2` georeferencing (`IFCPROJECTEDCRS` + `IFCMAPCONVERSION`), horizontal/vertical alignments (`IFCALIGNMENT` + `IFCRELNESTS` + zero-length terminators + Fresnel clothoids), `IFCLINEARPLACEMENT`, and 14-slot `IFCREINFORCINGBAR` lossless round-trip.
   - 3 new repo-local domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (`mep-network-hardy-cross`, `ifc43-alignment-infra`, `bim-4d5d-cost-schedule` — 26 total repo-local skills).
 
-## Wave 8 Targets
-- Building Energy Modeling (BEM) thermal load & daylighting solver (`bem-daylight-thermal`).
-- Room acoustics RT60 / ray-tracing reverberation & STI analysis (`acoustic-rt60-raytrace`).
-- Point-cloud scan-to-BIM RANSAC plane/cylinder extraction (`pointcloud-scan-to-bim`).
-- Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer and full 4D/5D `IfcTask`/`IfcCostItem` CPM schedule engine.
+- **Wave 8 (v0.8.0)**:
+  - 4D/5D PDM CPM construction scheduling (`FS`/`SS`/`FF`/`SF` + signed lags, Kahn's + 3-color DFS cycle detection, Total/Free Float, daily S-curve cashflow, PMI/EIA-748 EVM) + ISO 16739-1:2024 IFC4X3 `IFCTASK` / `IFCTASKTIME` / `IFCRELSEQUENCE` / `IFCLAGTIME` / `IFCRELASSIGNSTOPROCESS` export (`revcraft schedule`, MCP `inspect(schedule4d=...)`, WASM `eval_schedule4d_json`).
+  - Building Energy Modeling (`revcraft_bim::bem`): ISO 13790/52016 monthly/annual heat balance & EUI, NYCECC 2020 Table 5.5-4 / ASHRAE 90.1 Zone 4A envelope compliance, and BRE/CIBSE split-flux Daylight Factor screening (`revcraft bem`, MCP `inspect(bem=...)`, WASM `eval_bem_json`).
+  - Clean-room Scan-to-BIM point-cloud engine (`revcraft_formats::pointcloud`): ASPRS LAS 1.2/1.4 binary + ASCII XYZ/PTS parsing, deterministic `BTreeMap` voxel downsampling, `SplitMix64` RANSAC + 3×3 Jacobi PCA plane refit, USIBD LOA 10–50 deviation audit, and candidate `RevCraft-Pipe` DSL generation (`revcraft scan`, WASM `eval_scan_las_json`).
+  - 3 new repo-local domain skills authored and indexed in `.agents/skills/` and `AGENTS.md` (`bem-daylight-thermal`, `pointcloud-scan-to-bim`, `acoustic-rt60-raytrace` — 29 total repo-local skills).
+
+## Wave 9+ Targets
+- Room acoustics RT60 (Sabine/Eyring) & BVH geometric ray-tracing reverberation / STI engine (`acoustic-rt60-raytrace`).
+- Embodied carbon LCA (EN 15978 A1–C4 / EC3) & whole-life carbon reporting (`embodied-carbon-lca-en15978`).
+- Fire egress agent-based crowd simulation & NFPA 101 / IBC travel-distance verification (`fire-egress-agent-sim`).
+- Live WebRTC / Git-remote CRDT peer sync inside the browser `@revcraft/wasm` viewer.

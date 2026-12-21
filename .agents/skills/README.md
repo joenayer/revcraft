@@ -1,6 +1,6 @@
 # RevCraft Local BIM/IFC & Revit-Parity Skills
 
-Installed directly in the repository (26 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
+Installed directly in the repository (29 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
 All skills below are pure Markdown (zero executable scripts) and carry preserved MIT licenses under `licenses/`.
 
 ## RevCraft Workspace Overview Skill (1)
@@ -38,7 +38,7 @@ License: `licenses/IFC-Claude-Skill-Package-MIT.LICENSE`
 
 License: `licenses/Autodesk--mcp-MIT.LICENSE`
 
-## RevCraft-Native Domain Skills (8) — Waves 4, 6 & 7
+## RevCraft-Native Domain Skills (11) — Waves 4, 6, 7 & 8
 
 - `structural-fea-code-design` — Eurocode 2 (EN 1992-1-1) & ACI 318-19 ULS/SLS structural design checks + pure-Rust OOXML `.xlsx` SAF v2.1.0 writer
 - `arch-hlr-curtain-wall-detailing` — Parametric sloped glazing curtain wall topology, IBC 2024 / ADA 2010 multi-story stairs & railings, IFC4X3 mapping, and ISO 128 HLR linework
@@ -48,3 +48,6 @@ License: `licenses/Autodesk--mcp-MIT.LICENSE`
 - `mep-network-hardy-cross` — Pressurized pipe network hydraulics (EPANET 2.2 Todini–Pilati GGA, 3-regime Darcy–Weisbach, parabolic pumps, SPD Cholesky) and ASHRAE Handbook Ch. 21 equal-friction HVAC duct sizing (Altshul–Tsal, Huebscher $D_e$, velocity caps, critical index run)
 - `ifc43-alignment-infra` — ISO 16739-1:2024 (`IFC4X3_ADD2`) `IfcProjectedCRS` + `IfcMapConversion`, `IfcAlignment` + `IfcRelNests` + zero-length terminators, Fresnel clothoids, `IfcLinearPlacement`, and 14-slot `IfcReinforcingBar` round-trip
 - `bim-4d5d-cost-schedule` — 4D construction phasing & CPM scheduling (`IfcTask`/`IfcRelSequence`) linked to 5D CSI MasterFormat / UNIFORMAT II QTO, AACE Class 1–5 cost classes, and Earned Value Management (SPI/CPI/EAC)
+- `bem-daylight-thermal` — ISO 13790 / ISO 52016-1 monthly/annual heat balance, NYCECC 2020 Table 5.5-4 / ASHRAE 90.1-2022 Zone 4A envelope compliance, and BRE/CIBSE split-flux average Daylight Factor
+- `pointcloud-scan-to-bim` — Clean-room ASPRS LAS 1.2/1.4 & ASCII XYZ/PTS parsing, deterministic `BTreeMap` voxel downsampling, `SplitMix64` RANSAC + 3×3 Jacobi PCA plane refit, USIBD LOA 10–50 deviation audit, and `RevCraft-Pipe` DSL generation
+- `acoustic-rt60-raytrace` — Room acoustics RT60 (Sabine, Eyring–Norris), ISO 3382 / ANSI S12.60 targets, IEC 60268-16 STI, and BVH specular/diffuse ray-tracing architecture (Wave 9+)

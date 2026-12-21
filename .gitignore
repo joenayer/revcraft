@@ -9,3 +9,4 @@
 *.rvt
 *.rfa
 .DS_Store
+web/viewer/pkg/

@@ -5,7 +5,9 @@ use revcraft_bim::analysis::{
     check_building_code, code_report_to_sarif, compute_qto, qto_to_csv, qto_to_markdown,
 };
 use revcraft_bim::bbs::{RoundingMode, bbs_to_csv, bbs_to_markdown, generate_bbs_for_model};
+use revcraft_bim::bem::{EnvelopePreset, analyze_model_bem, bem_report_to_markdown};
 use revcraft_bim::mep_network::{analyze_model_mep, mep_report_to_markdown};
+use revcraft_bim::schedule4d::{schedule_report_to_markdown, synthesize_schedule_from_model};
 use revcraft_bim::structural_code::{
     DesignCode, check_model_structural_codes, structural_report_to_markdown,
 };
@@ -14,6 +16,9 @@ use revcraft_engine::crdt::{CrdtBimDoc, read_git_workset_refs, write_git_workset
 use revcraft_engine::diff::{diff_models, diff_to_markdown};
 use revcraft_formats::fea::{FeaLoadOptions, fea_report_to_markdown, solve_saf_fea};
 use revcraft_formats::pdf::ViewPreset;
+use revcraft_formats::pointcloud::{
+    RansacOptions, analyze_point_cloud, parse_ascii_xyz_pts, parse_las, scan_report_to_markdown,
+};
 use revcraft_formats::{export_schedule_csv, glb, ifc, pdf, rvt_cfb, saf, saf_xlsx, svg};
 use revcraft_lang::{GRAMMAR_GBNF, SPEC_CORE, eval_script, topic_doc};
 use std::io::Read as _;
@@ -35,6 +40,9 @@ fn main() -> ExitCode {
         "design" => cmd_design(&args[1..]),
         "fea" => cmd_fea(&args[1..]),
         "mep" => cmd_mep(&args[1..]),
+        "schedule" => cmd_schedule(&args[1..]),
+        "bem" => cmd_bem(&args[1..]),
+        "scan" => cmd_scan(&args[1..]),
         "saf" => cmd_saf(&args[1..]),
         "workset" => cmd_workset(&args[1..]),
         "rvt-inspect" => cmd_rvt_inspect(&args[1..]),
@@ -68,6 +76,9 @@ USAGE:
   revcraft design <SCRIPT.rcp|.ifc> [--code ec2|aci318|both] [--format md|json]
   revcraft fea <SCRIPT.rcp|.ifc> [--udl-kn-m 25] [--slab-kpa 0] [--self-weight 1.35] [--p-delta] [--modes N] [--lateral-x-kn 0] [--drift-limit 0.02] [--snap-tol-mm 25] [--support fixed|hinged] [--format md|json]
   revcraft mep <SCRIPT.rcp|.ifc> [--reservoir-head-m 40] [--friction-pa-m 0.8] [--format md|json]
+  revcraft schedule <SCRIPT.rcp|.ifc> [--cci 1.0] [--ifc <OUT_4D.ifc>] [--format md|json]
+  revcraft bem <SCRIPT.rcp|.ifc> [--preset nycecc2020|ashrae901] [--strict] [--format md|json]
+  revcraft scan <CLOUD.las|.xyz|.pts> [--voxel-m 0.05] [--max-planes 12] [--dist-tol-m 0.02] [--out-rcp <OUT.rcp>] [--format md|json]
   revcraft saf <SCRIPT.rcp|.ifc> [--format json|md|csv] [--snap-tol-mm 10] [--support fixed|hinged] [--xlsx <FILE.xlsx>] [--out <DIR>]
   revcraft workset <claim|relinquish|status|sync|compact> [--peer <NAME>] [--workset <NAME>] [--repo <DIR>]
   revcraft rvt-inspect <FILE.rvt|.rfa> [--json]
@@ -1120,6 +1131,304 @@ fn cmd_mep(args: &[String]) -> ExitCode {
             serde_json::to_string_pretty(&bundle).unwrap_or_default()
         ),
         _ => print!("{}", mep_report_to_markdown(&bundle)),
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_schedule(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut cci: f64 = 1.0;
+    let mut ifc_out: Option<PathBuf> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    eprintln!("missing value for --format");
+                    return ExitCode::from(2);
+                };
+                let f_low = f.to_ascii_lowercase();
+                if !matches!(f_low.as_str(), "md" | "json") {
+                    eprintln!("invalid --format value '{f}': expected 'md' or 'json'");
+                    return ExitCode::from(2);
+                }
+                format = f_low;
+            }
+            "--cci" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    eprintln!("invalid --cci value: expected finite positive number");
+                    return ExitCode::from(2);
+                };
+                cci = v;
+            }
+            "--ifc" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("missing path for --ifc");
+                    return ExitCode::from(2);
+                };
+                ifc_out = Some(PathBuf::from(p));
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!(
+            "usage: revcraft schedule <SCRIPT.rcp|.ifc> [--cci 1.0] [--ifc <OUT_4D.ifc>] [--format md|json]"
+        );
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let rep = match synthesize_schedule_from_model(&model, cci) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("schedule error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(out_p) = ifc_out {
+        let step = ifc::export_ifc4_with_schedule(&model, Some(&rep));
+        if let Err(e) = std::fs::write(&out_p, step.as_bytes()) {
+            eprintln!("failed to write {}: {e}", out_p.display());
+            return ExitCode::from(1);
+        }
+    }
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()),
+        _ => print!("{}", schedule_report_to_markdown(&rep)),
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_bem(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut preset = EnvelopePreset::Nycecc2020Zone4A;
+    let mut strict = false;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    eprintln!("missing value for --format");
+                    return ExitCode::from(2);
+                };
+                let f_low = f.to_ascii_lowercase();
+                if !matches!(f_low.as_str(), "md" | "json") {
+                    eprintln!("invalid --format value '{f}': expected 'md' or 'json'");
+                    return ExitCode::from(2);
+                }
+                format = f_low;
+            }
+            "--preset" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("missing value for --preset");
+                    return ExitCode::from(2);
+                };
+                match v.to_ascii_lowercase().as_str() {
+                    "nycecc2020" | "nycecc" => preset = EnvelopePreset::Nycecc2020Zone4A,
+                    "ashrae901" | "ashrae" => preset = EnvelopePreset::Ashrae901Zone4A,
+                    other => {
+                        eprintln!(
+                            "invalid --preset '{other}': expected 'nycecc2020' or 'ashrae901'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--strict" => strict = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!(
+            "usage: revcraft bem <SCRIPT.rcp|.ifc> [--preset nycecc2020|ashrae901] [--strict] [--format md|json]"
+        );
+        return ExitCode::from(2);
+    };
+    let model = match load_model_from_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let rep = analyze_model_bem(&model, preset);
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()),
+        _ => print!("{}", bem_report_to_markdown(&rep)),
+    }
+    if strict && !rep.envelope.all_pass {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_scan(args: &[String]) -> ExitCode {
+    let mut format = "md".to_string();
+    let mut voxel_m: f64 = 0.05;
+    let mut max_planes: usize = 12;
+    let mut dist_tol_m: f64 = 0.02;
+    let mut out_rcp: Option<PathBuf> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    eprintln!("missing value for --format");
+                    return ExitCode::from(2);
+                };
+                let f_low = f.to_ascii_lowercase();
+                if !matches!(f_low.as_str(), "md" | "json") {
+                    eprintln!("invalid --format value '{f}': expected 'md' or 'json'");
+                    return ExitCode::from(2);
+                }
+                format = f_low;
+            }
+            "--voxel-m" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    eprintln!("invalid --voxel-m value: expected finite positive number");
+                    return ExitCode::from(2);
+                };
+                voxel_m = v;
+            }
+            "--max-planes" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|v| *v >= 1 && *v <= 64)
+                else {
+                    eprintln!("invalid --max-planes value: expected integer 1..=64");
+                    return ExitCode::from(2);
+                };
+                max_planes = v;
+            }
+            "--dist-tol-m" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    eprintln!("invalid --dist-tol-m value: expected finite positive number");
+                    return ExitCode::from(2);
+                };
+                dist_tol_m = v;
+            }
+            "--out-rcp" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("missing path for --out-rcp");
+                    return ExitCode::from(2);
+                };
+                out_rcp = Some(PathBuf::from(p));
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown flag: {flag}");
+                return ExitCode::from(2);
+            }
+            p => path = Some(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!(
+            "usage: revcraft scan <CLOUD.las|.xyz|.pts> [--voxel-m 0.05] [--max-planes 12] [--dist-tol-m 0.02] [--out-rcp <OUT.rcp>] [--format md|json]"
+        );
+        return ExitCode::from(2);
+    };
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let cloud = if ext == "las" {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("failed to read {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        };
+        match parse_las(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("LAS parse error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("failed to read {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        };
+        match parse_ascii_xyz_pts(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("point cloud parse error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    let opts = RansacOptions {
+        voxel_size_m: voxel_m,
+        max_planes,
+        dist_threshold_m: dist_tol_m,
+        ..RansacOptions::default()
+    };
+    let rep = match analyze_point_cloud(&cloud, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("scan-to-bim error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(rcp_p) = out_rcp
+        && let Err(e) = std::fs::write(&rcp_p, rep.candidate_dsl.as_bytes())
+    {
+        eprintln!("failed to write {}: {e}", rcp_p.display());
+        return ExitCode::from(1);
+    }
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()),
+        _ => print!("{}", scan_report_to_markdown(&rep)),
     }
     ExitCode::SUCCESS
 }

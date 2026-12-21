@@ -414,3 +414,30 @@ tier = "P1"
 status = "shipped"
 command = "eval --out model.ifc | ifc-import <file.ifc>"
 test = "revcraft_formats::ifc::tests::ifc4x3_alignment_map_conversion_and_rebar_round_trip_with_fresnel_clothoid"
+
+[[feature]]
+id = "SCHED-001"
+area = "110% Beyond Revit"
+name = "4D/5D PDM CPM Construction Scheduling (FS/SS/FF/SF + Lags, S-Curve, PMI/EIA-748 EVM) & IFC4X3 IFCTASK/IFCRELSEQUENCE Export"
+tier = "P1"
+status = "shipped"
+command = "schedule <SCRIPT.rcp|.ifc> [--cci 1.0] [--ifc <OUT_4D.ifc>] [--format md|json]"
+test = "revcraft_bim::schedule4d::tests::pdm_six_activity_cpm_and_evm_snapshot_matches_verified_benchmark"
+
+[[feature]]
+id = "BEM-001"
+area = "110% Beyond Revit"
+name = "ISO 13790/52016 Building Energy Modeling (Monthly Heat Balance & EUI), NYCECC 2020 / ASHRAE 90.1 Zone 4A Envelope Compliance & BRE Split-Flux Daylight"
+tier = "P1"
+status = "shipped"
+command = "bem <SCRIPT.rcp|.ifc> [--preset nycecc2020|ashrae901] [--strict] [--format md|json]"
+test = "revcraft_bim::bem::tests::iso13790_single_zone_thermal_balance_matches_verified_benchmark"
+
+[[feature]]
+id = "SCAN-001"
+area = "110% Beyond Revit"
+name = "Clean-Room ASPRS LAS 1.2/1.4 & ASCII XYZ/PTS Point-Cloud Ingestion, Deterministic Voxel+RANSAC/PCA Plane Extraction, USIBD LOA Audit & DSL Synthesis"
+tier = "P1"
+status = "shipped"
+command = "scan <CLOUD.las|.xyz|.pts> [--voxel-m 0.05] [--max-planes 12] [--out-rcp <OUT.rcp>] [--format md|json]"
+test = "revcraft_formats::pointcloud::tests::las12_synthetic_three_planes_ransac_and_deviation_matches_benchmark"

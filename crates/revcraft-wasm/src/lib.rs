@@ -3,11 +3,14 @@
 
 use revcraft_bim::analysis::{check_building_code, code_report_to_sarif, compute_qto};
 use revcraft_bim::bbs::{RoundingMode, generate_bbs_for_model};
+use revcraft_bim::bem::{EnvelopePreset, analyze_model_bem};
 use revcraft_bim::mep_network::analyze_model_mep;
+use revcraft_bim::schedule4d::synthesize_schedule_from_model;
 use revcraft_bim::structural_code::{DesignCode, check_model_structural_codes};
 use revcraft_engine::Session;
 use revcraft_formats::fea::{FeaLoadOptions, solve_saf_fea};
 use revcraft_formats::pdf::ViewPreset;
+use revcraft_formats::pointcloud::{RansacOptions, analyze_point_cloud, parse_las};
 use revcraft_formats::{glb, ifc, pdf, saf, saf_xlsx, svg};
 use revcraft_lang::eval_script;
 use serde_json::json;
@@ -216,6 +219,53 @@ pub fn eval_mep_json(
     let bundle = analyze_model_mep(session.model(), head, friction)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     serde_json::to_string_pretty(&bundle).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Synthesizes a 4D/5D PDM CPM schedule + daily S-curve cashflow from a `RevCraft-Pipe` script as JSON.
+#[wasm_bindgen]
+pub fn eval_schedule4d_json(script: &str, cci: f64) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let rep = synthesize_schedule_from_model(session.model(), cci)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string_pretty(&rep).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Runs ISO 13790/52016 Building Energy Modeling + NYCECC 2020/ASHRAE 90.1 + BRE split-flux daylight as JSON.
+#[wasm_bindgen]
+pub fn eval_bem_json(script: &str, preset: Option<String>) -> Result<String, JsValue> {
+    let session = eval_strict(script)?;
+    let ep = match preset
+        .as_deref()
+        .unwrap_or("nycecc2020")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "ashrae901" | "ashrae" => EnvelopePreset::Ashrae901Zone4A,
+        _ => EnvelopePreset::Nycecc2020Zone4A,
+    };
+    let rep = analyze_model_bem(session.model(), ep);
+    serde_json::to_string_pretty(&rep).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Parses an ASPRS LAS 1.2/1.4 binary buffer and runs voxel downsampling + RANSAC/PCA Scan-to-BIM extraction as JSON.
+#[wasm_bindgen]
+pub fn eval_scan_las_json(
+    las_bytes: &[u8],
+    voxel_m: f64,
+    max_planes: usize,
+) -> Result<String, JsValue> {
+    let cloud = parse_las(las_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let opts = RansacOptions {
+        voxel_size_m: if voxel_m.is_finite() && voxel_m > 0.0 {
+            voxel_m
+        } else {
+            0.05
+        },
+        max_planes: max_planes.clamp(1, 64),
+        ..RansacOptions::default()
+    };
+    let rep = analyze_point_cloud(&cloud, &opts).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string_pretty(&rep).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Evaluates a `RevCraft-Pipe` script and returns a compact WebGL2-ready mesh scene JSON
