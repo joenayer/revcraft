@@ -11,7 +11,10 @@ Use this skill when designing, implementing, or debugging BIMCraft WASM plugins 
 
 - **JSON parsing dominates fuel**: `serde_json::from_str` on large host responses (full `inspect`, unfiltered `elements`, or full `assets` payloads with textures/styles/hatch definitions) can consume 10M–25M instructions on a single call and trap with `OutOfFuel` before any solver runs.
 - **Avoid double-fetching**: Never call `elements` twice for the same category in one command; pass a fetched slice or `BimModel` into composite commands (e.g. `engineering_audit`) rather than re-querying the host.
-- **Keep WASM binary & allocator lean**: Build `cdylib` with `opt-level = 3`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`, and **zero** WASI imports (`wasm-objdump -x` / `imports == 0`).
+- **Keep WASM binary & allocator lean (Empirical `opt-level = "s"` Rule)**:
+  - **NEVER use `opt-level = "z"` or `wasm-opt -Oz`** on plugins that deserialize multi-category JSON payloads: LLVM's `minsize` strips `serde_json` loop unrolling/inlining and triggers `OutOfFuel` traps under `wasmi`'s 20M instruction cap (measured on `revcraft-engineering` Milestone #8: `opt-level = "z"` shrunk binary to `920.5 KiB` but tripped `OutOfFuel` on `fea_check`, `saf_analytical_export`, and `engineering_audit`).
+  - **Use `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`** (and `wasm-opt -Os` if Binaryen is installed): balances compact binary size (`1044.0 KiB` vs `1188.9 KiB` at `opt-level = 2` for 13 commands) while staying comfortably inside `wasmi`'s 20M fuel cap, with **zero** WASI imports (`imports == 0`).
+  - **Enforce a hard WASM size-budget guardrail** in `scripts/verify_revcraft_plugin.sh` (e.g., `MAX_WASM_BYTES = 1280 * 1024` / `1.25 MiB`) alongside live `bimcraft-cli` execution of every command.
 
 ## 2. Host Query Patterns That Stay Under 20M Fuel
 
