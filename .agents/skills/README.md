@@ -1,6 +1,6 @@
 # RevCraft Local BIM/IFC & Revit-Parity Skills
 
-Installed directly in the repository (29 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
+Installed directly in the repository (30 skills total) because the global Gemini Skills Manager account is at the 100-skill cap.
 All skills below are pure Markdown (zero executable scripts) and carry preserved MIT licenses under `licenses/`.
 
 ## RevCraft Workspace Overview Skill (1)
@@ -38,7 +38,7 @@ License: `licenses/IFC-Claude-Skill-Package-MIT.LICENSE`
 
 License: `licenses/Autodesk--mcp-MIT.LICENSE`
 
-## RevCraft-Native Domain Skills (11) — Waves 4, 6, 7 & 8
+## RevCraft-Native Domain Skills (12) — Waves 4, 6, 7, 8 & Plugin SDK
 
 - `structural-fea-code-design` — Eurocode 2 (EN 1992-1-1) & ACI 318-19 ULS/SLS structural design checks + pure-Rust OOXML `.xlsx` SAF v2.1.0 writer
 - `arch-hlr-curtain-wall-detailing` — Parametric sloped glazing curtain wall topology, IBC 2024 / ADA 2010 multi-story stairs & railings, IFC4X3 mapping, and ISO 128 HLR linework
@@ -51,3 +51,4 @@ License: `licenses/Autodesk--mcp-MIT.LICENSE`
 - `bem-daylight-thermal` — ISO 13790 / ISO 52016-1 monthly/annual heat balance, NYCECC 2020 Table 5.5-4 / ASHRAE 90.1-2022 Zone 4A envelope compliance, and BRE/CIBSE split-flux average Daylight Factor
 - `pointcloud-scan-to-bim` — Clean-room ASPRS LAS 1.2/1.4 & ASCII XYZ/PTS parsing, deterministic `BTreeMap` voxel downsampling, `SplitMix64` RANSAC + 3×3 Jacobi PCA plane refit, USIBD LOA 10–50 deviation audit, and `RevCraft-Pipe` DSL generation
 - `acoustic-rt60-raytrace` — Room acoustics RT60 (Sabine, Eyring–Norris), ISO 3382 / ANSI S12.60 targets, IEC 60268-16 STI, and BVH specular/diffuse ray-tracing architecture (Wave 9+)
+- `wasmi-plugin-fuel-budget` — Budgeting BIMCraft WASM plugins under `wasmi`'s 20M instruction fuel cap (`assets { brief: true }`, category-scoped pagination, explicit room/entity truncation disclosure, and zero-WASI `cdylib` guardrails)
